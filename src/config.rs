@@ -184,7 +184,7 @@ impl Config {
         if !new_contents.is_empty() {
             new_contents.push('\n');
         }
-        if write_secret_file(&tmp_path, new_contents.as_bytes()).is_ok() {
+        if write_secret_file_inner(&tmp_path, new_contents.as_bytes(), false).is_ok() {
             if fs::rename(&tmp_path, env_path).is_err() {
                 let _ = fs::remove_file(&tmp_path);
             } else {
@@ -261,12 +261,18 @@ pub fn validate_api_key(key: &str) -> Result<(), String> {
 }
 
 pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_secret_file_inner(path, data, true)
+}
+
+fn write_secret_file_inner(path: &Path, data: &[u8], lock_parent: bool) -> Result<(), String> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         #[cfg(unix)]
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if lock_parent {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let mut opts = fs::OpenOptions::new();
@@ -363,6 +369,67 @@ mod tests {
 
         let err = read_credentials_file(&link).unwrap_err();
         assert!(err.contains("symlink"), "got {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scrub_fleet_registration_key_preserves_parent_dir_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("maid-scrub-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_file = dir.join("agent.env");
+        fs::write(
+            &env_file,
+            "MAID_FLEET_REGISTRATION_KEY=secret\nCONTROL_PLANE_URL=https://example.com\n",
+        )
+        .unwrap();
+
+        let mut cfg = Config {
+            control_plane_url: "https://example.com".to_string(),
+            fleet_registration_key: "secret".to_string(),
+            node_name: "test".to_string(),
+            node_location: "test".to_string(),
+            node_country_code: None,
+            node_city: None,
+            public_ip: None,
+            endpoint_host: None,
+            endpoint_port: 51820,
+            wg_interface: "wg0".to_string(),
+            listen_port: 51820,
+            egress_interface: None,
+            egress_interface6: None,
+            manage_interface: true,
+            poll_interval_secs: 15,
+            enable_sse_push: true,
+            sse_stream_max_time_secs: 1800,
+            active_window_secs: 180,
+            ram_only: true,
+            attest_interval_secs: 300,
+            credentials_file: None,
+            state_dir: dir.join("state"),
+            wg_ipv6_supernet: "fd42:4d41:6964::/48".to_string(),
+            pq_psk_port: 51821,
+            max_users: 100,
+            dns_filtering_relay: false,
+            env_file: env_file.clone(),
+        };
+
+        cfg.scrub_fleet_registration_key();
+
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o755);
+
+        let file_mode = fs::metadata(&env_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        let scrubbed = fs::read_to_string(&env_file).unwrap();
+        assert_eq!(scrubbed, "CONTROL_PLANE_URL=https://example.com\n");
+        assert!(cfg.fleet_registration_key.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
