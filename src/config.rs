@@ -1,0 +1,368 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub control_plane_url: String,
+    pub fleet_registration_key: String,
+    pub node_name: String,
+    pub node_location: String,
+    pub node_country_code: Option<String>,
+    pub node_city: Option<String>,
+    pub public_ip: Option<String>,
+    pub endpoint_host: Option<String>,
+    pub endpoint_port: u16,
+    pub wg_interface: String,
+    pub listen_port: u16,
+    pub egress_interface: Option<String>,
+    pub egress_interface6: Option<String>,
+    pub manage_interface: bool,
+    pub poll_interval_secs: u64,
+    pub enable_sse_push: bool,
+    pub sse_stream_max_time_secs: u64,
+    pub active_window_secs: u64,
+    pub ram_only: bool,
+    pub attest_interval_secs: u64,
+    pub credentials_file: Option<PathBuf>,
+    pub state_dir: PathBuf,
+    pub wg_ipv6_supernet: String,
+    pub pq_psk_port: u16,
+    pub max_users: u64,
+    pub dns_filtering_relay: bool,
+    pub env_file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCredentials {
+    pub server_id: u64,
+    pub api_key: String,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, String> {
+        let control_plane_url = env_trimmed("CONTROL_PLANE_URL")
+            .ok_or_else(|| "CONTROL_PLANE_URL is required".to_string())?;
+        if !control_plane_url.starts_with("https://") {
+            return Err("CONTROL_PLANE_URL must use https://".to_string());
+        }
+        let control_plane_url = control_plane_url.trim_end_matches('/').to_string();
+
+        let ram_only = env_bool("RAM_ONLY", false);
+        let default_state_dir = if ram_only {
+            "/run/elektrine-maid"
+        } else {
+            "/var/lib/elektrine-maid"
+        };
+        let state_dir = PathBuf::from(
+            env_trimmed("STATE_DIR").unwrap_or_else(|| default_state_dir.to_string()),
+        );
+
+        let endpoint_port = env_u16("ENDPOINT_PORT", 51820)?;
+        let listen_port = env_u16("LISTEN_PORT", endpoint_port)?;
+        let node_name = env_trimmed("NODE_NAME").unwrap_or_else(read_hostname);
+
+        Ok(Self {
+            control_plane_url,
+            fleet_registration_key: env_trimmed("MAID_FLEET_REGISTRATION_KEY").unwrap_or_default(),
+            node_name,
+            node_location: env_trimmed("NODE_LOCATION").unwrap_or_else(|| "unknown".to_string()),
+            node_country_code: env_trimmed("NODE_COUNTRY_CODE"),
+            node_city: env_trimmed("NODE_CITY"),
+            public_ip: env_trimmed("PUBLIC_IP"),
+            endpoint_host: env_trimmed("ENDPOINT_HOST"),
+            endpoint_port,
+            wg_interface: env_trimmed("WG_INTERFACE").unwrap_or_else(|| "wg0".to_string()),
+            listen_port,
+            egress_interface: env_trimmed("EGRESS_INTERFACE"),
+            egress_interface6: env_trimmed("EGRESS_INTERFACE6"),
+            manage_interface: env_bool("MANAGE_INTERFACE", true),
+            poll_interval_secs: env_u64("POLL_INTERVAL", 15)?.max(1),
+            enable_sse_push: env_bool("ENABLE_SSE_PUSH", true),
+            sse_stream_max_time_secs: env_u64("SSE_STREAM_MAX_TIME", 1800)?.max(60),
+            active_window_secs: env_u64("ACTIVE_WINDOW", 180)?,
+            ram_only,
+            attest_interval_secs: env_u64("ATTEST_INTERVAL", 300)?.max(10),
+            credentials_file: env_trimmed("CREDENTIALS_FILE").map(PathBuf::from),
+            state_dir,
+            wg_ipv6_supernet: env_trimmed("MAID_WG_IPV6_SUPERNET")
+                .unwrap_or_else(|| "fd42:4d41:6964::/48".to_string()),
+            pq_psk_port: env_u16("MAID_PQ_PSK_PORT", 51821)?,
+            max_users: env_u64("MAID_AGENT_MAX_USERS", 100)?.max(1),
+            dns_filtering_relay: env_bool("DNS_FILTERING_RELAY", false),
+            env_file: PathBuf::from(
+                env_trimmed("MAID_ENV_FILE")
+                    .unwrap_or_else(|| "/etc/elektrine-maid-agent.env".to_string()),
+            ),
+        })
+    }
+
+    pub fn api_base(&self) -> String {
+        format!("{}/api", self.control_plane_url)
+    }
+
+    pub fn state_file(&self) -> PathBuf {
+        self.state_dir.join("agent.env")
+    }
+
+    pub fn wg_private_key_file(&self) -> PathBuf {
+        self.state_dir.join("wg-private.key")
+    }
+
+    pub fn load_credentials(&self) -> Result<Option<NodeCredentials>, String> {
+        let state_file = self.state_file();
+        let src = if file_non_empty(&state_file) {
+            state_file
+        } else if let Some(ref cred_file) = self.credentials_file
+            && file_non_empty(cred_file)
+        {
+            cred_file.clone()
+        } else {
+            return Ok(None);
+        };
+
+        read_credentials_file(&src).map(Some)
+    }
+
+    pub fn save_credentials(&self, creds: &NodeCredentials) -> Result<(), String> {
+        validate_api_key(&creds.api_key)?;
+        if creds.server_id == 0 {
+            return Err("invalid SERVER_ID (must be > 0)".to_string());
+        }
+        let path = self.state_file();
+        let content = format!("SERVER_ID={}\nAPI_KEY={}\n", creds.server_id, creds.api_key);
+        write_secret_file(&path, content.as_bytes())
+    }
+
+    pub fn scrub_fleet_registration_key(&mut self) {
+        self.fleet_registration_key.clear();
+        let env_path = &self.env_file;
+        let Ok(meta) = fs::symlink_metadata(env_path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+        let Ok(contents) = fs::read_to_string(env_path) else {
+            return;
+        };
+        let mut had_key = false;
+        let filtered: Vec<&str> = contents
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                let is_key = trimmed.starts_with("MAID_FLEET_REGISTRATION_KEY=")
+                    || trimmed.strip_prefix("export").is_some_and(|rest| {
+                        rest.trim_start()
+                            .starts_with("MAID_FLEET_REGISTRATION_KEY=")
+                    });
+                if is_key {
+                    had_key = true;
+                }
+                !is_key
+            })
+            .collect();
+        if !had_key {
+            return;
+        }
+        let Some(parent) = env_path.parent() else {
+            return;
+        };
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            env_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("elektrine-maid-agent.env"),
+            uuid::Uuid::new_v4()
+        );
+        let tmp_path = parent.join(tmp_name);
+        let mut new_contents = filtered.join("\n");
+        if !new_contents.is_empty() {
+            new_contents.push('\n');
+        }
+        if write_secret_file(&tmp_path, new_contents.as_bytes()).is_ok() {
+            if fs::rename(&tmp_path, env_path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                eprintln!(
+                    "INFO: scrubbed MAID_FLEET_REGISTRATION_KEY from {}",
+                    env_path.display()
+                );
+            }
+        }
+    }
+}
+
+pub fn read_credentials_file(path: &Path) -> Result<NodeCredentials, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to read symlinked state file: {}",
+            path.display()
+        ));
+    }
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_credentials_str(&content)
+}
+
+pub fn parse_credentials_str(content: &str) -> Result<NodeCredentials, String> {
+    let mut server_id: Option<u64> = None;
+    let mut api_key: Option<String> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            match k.trim() {
+                "SERVER_ID" => {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        let parsed = val
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&id| id > 0)
+                            .ok_or_else(|| "invalid SERVER_ID format".to_string())?;
+                        server_id = Some(parsed);
+                    }
+                }
+                "API_KEY" => {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        validate_api_key(val)?;
+                        api_key = Some(val.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    match (server_id, api_key) {
+        (Some(server_id), Some(api_key)) => Ok(NodeCredentials { server_id, api_key }),
+        _ => Err("state file missing SERVER_ID or API_KEY".to_string()),
+    }
+}
+
+pub fn validate_api_key(key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || !key.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'-')
+        })
+    {
+        return Err("invalid API_KEY format".to_string());
+    }
+    Ok(())
+}
+
+pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    file.write_all(data)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+fn file_non_empty(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
+fn env_trimmed(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match env::var(key).ok().map(|s| s.trim().to_string()).as_deref() {
+        Some("1" | "true" | "TRUE" | "yes" | "YES") => true,
+        Some("0" | "false" | "FALSE" | "no" | "NO") => false,
+        _ => default,
+    }
+}
+
+fn env_u16(key: &str, default: u16) -> Result<u16, String> {
+    match env_trimmed(key) {
+        Some(raw) => raw
+            .parse::<u16>()
+            .map_err(|_| format!("invalid integer for {key}: {raw}")),
+        None => Ok(default),
+    }
+}
+
+fn env_u64(key: &str, default: u64) -> Result<u64, String> {
+    match env_trimmed(key) {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid integer for {key}: {raw}")),
+        None => Ok(default),
+    }
+}
+
+fn read_hostname() -> String {
+    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    env_trimmed("HOSTNAME").unwrap_or_else(|| "maid-node".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_credentials_rejects_invalid_values() {
+        let valid = "SERVER_ID=42\nAPI_KEY=abc.123_~+/-\n";
+        assert_eq!(
+            parse_credentials_str(valid).unwrap(),
+            NodeCredentials {
+                server_id: 42,
+                api_key: "abc.123_~+/-".to_string(),
+            }
+        );
+
+        assert!(parse_credentials_str("SERVER_ID=abc\nAPI_KEY=ok\n").is_err());
+        assert!(parse_credentials_str("SERVER_ID=0\nAPI_KEY=ok\n").is_err());
+        assert!(parse_credentials_str("SERVER_ID=1\nAPI_KEY=bad space\n").is_err());
+        assert!(parse_credentials_str("SERVER_ID=1\n").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_credentials_refuses_symlinks() {
+        let dir = env::temp_dir().join(format!("maid-cred-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.env");
+        let link = dir.join("agent.env");
+        fs::write(&target, "SERVER_ID=7\nAPI_KEY=valid_key\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = read_credentials_file(&link).unwrap_err();
+        assert!(err.contains("symlink"), "got {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

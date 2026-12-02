@@ -1,0 +1,38 @@
+[package]
+name = "maid-node"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+publish = false
+description = "RAM-only WireGuard VPN exit node daemon for Elektrine Maid with AMD SEV-SNP attestation, SSE peer sync, and an optional in-tunnel DNS relay"
+
+[lib]
+name = "maid_node"
+path = "src/lib.rs"
+
+[[bin]]
+name = "maid-node"
+path = "src/main.rs"
+
+[dependencies]
+data-encoding = { version = "2.11.1", default-features = false, features = ["alloc", "std"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
+getrandom = { version = "0.4.3", default-features = false, features = ["std"] }
+libc = { version = "0.2", default-features = false, features = ["std"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc", "zeroize"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1.29.2", default-features = false, features = ["std", "v4"] }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc", "derive", "std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = true
