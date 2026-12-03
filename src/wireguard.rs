@@ -171,13 +171,33 @@ pub async fn interface_up(wg_interface: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+async fn interface_public_key(wg_interface: &str) -> Option<String> {
+    let output = Command::new("wg")
+        .args(["show", wg_interface, "public-key"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let key = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if key.is_empty() { None } else { Some(key) }
+}
+
 pub async fn ensure_interface(
     cfg: &Config,
     keys: &NodeKeys,
     range: &str,
     ipv6_range: Option<&str>,
 ) -> Result<(), String> {
-    if !cfg.manage_interface || interface_up(&cfg.wg_interface).await {
+    if !cfg.manage_interface {
+        return Ok(());
+    }
+    if interface_up(&cfg.wg_interface).await
+        && interface_public_key(&cfg.wg_interface).await.as_deref() == Some(keys.wg_public_b64())
+    {
         return Ok(());
     }
     if !valid_ipv4_cidr(range) {
@@ -299,23 +319,14 @@ async fn enable_forwarding_and_nat(
         )
         .await;
 
-        let nat_check = [
-            "-t",
-            "nat",
-            "-C",
-            "POSTROUTING",
-            "-s",
-            range,
-            "-o",
-            &egress,
-            "-j",
-            "MASQUERADE",
-        ];
+        let nat_check = masquerade_args("-C", range, &egress);
         if run_cmd("iptables", &nat_check).await.is_err() {
-            let mut nat_add = nat_check;
-            nat_add[3] = "-A";
-            if run_cmd("iptables", &nat_add).await.is_ok() {
-                eprintln!("INFO: added NAT MASQUERADE for {range} via {egress}");
+            let nat_add = masquerade_args("-A", range, &egress);
+            match run_cmd("iptables", &nat_add).await {
+                Ok(_) => eprintln!("INFO: added NAT MASQUERADE for {range} via {egress}"),
+                Err(err) => eprintln!(
+                    "WARN: failed to add IPv4 NAT MASQUERADE for {range} via {egress}: {err}"
+                ),
             }
         }
 
@@ -569,22 +580,15 @@ async fn enable_forwarding_and_nat(
             v6_net,
             egress6.filter(|e| !e.is_empty() && e != &cfg.wg_interface),
         ) {
-            let nat_check = [
-                "-t",
-                "nat",
-                "-C",
-                "POSTROUTING",
-                "-s",
-                v6_net,
-                "-o",
-                &egress6,
-                "-j",
-                "MASQUERADE",
-            ];
+            let nat_check = masquerade_args("-C", v6_net, &egress6);
             if run_cmd("ip6tables", &nat_check).await.is_err() {
-                let mut nat_add = nat_check;
-                nat_add[3] = "-A";
-                let _ = run_cmd("ip6tables", &nat_add).await;
+                let nat_add = masquerade_args("-A", v6_net, &egress6);
+                match run_cmd("ip6tables", &nat_add).await {
+                    Ok(_) => eprintln!("INFO: added IPv6 NAT MASQUERADE for {v6_net} via {egress6}"),
+                    Err(err) => eprintln!(
+                        "WARN: failed to add IPv6 NAT MASQUERADE for {v6_net} via {egress6}: {err}"
+                    ),
+                }
             }
             ensure_rule_top(
                 "ip6tables",
@@ -1005,6 +1009,21 @@ async fn flush_rule(bin: &str, args: &[&str]) {
     while run_cmd(bin, args).await.is_ok() {}
 }
 
+fn masquerade_args<'a>(action: &'a str, range: &'a str, egress: &'a str) -> [&'a str; 10] {
+    [
+        "-t",
+        "nat",
+        action,
+        "POSTROUTING",
+        "-s",
+        range,
+        "-o",
+        egress,
+        "-j",
+        "MASQUERADE",
+    ]
+}
+
 async fn ensure_rule_top(bin: &str, chain: &str, spec: &[&str]) {
     let mut check = Vec::with_capacity(2 + spec.len());
     check.push("-C");
@@ -1075,5 +1094,39 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t(none)\t(none)\t10.8.0.3/32\t0\t0\
         let (active, score) = count_active_and_load(&peers, 1_700_000_050, 180, 100);
         assert_eq!(active, 1);
         assert_eq!(score, 1.0);
+    }
+
+    #[test]
+    fn builds_valid_nat_masquerade_args() {
+        assert_eq!(
+            masquerade_args("-C", "10.8.2.0/24", "eth0"),
+            [
+                "-t",
+                "nat",
+                "-C",
+                "POSTROUTING",
+                "-s",
+                "10.8.2.0/24",
+                "-o",
+                "eth0",
+                "-j",
+                "MASQUERADE"
+            ]
+        );
+        assert_eq!(
+            masquerade_args("-A", "fd42:4d41:6964:802::/64", "eth0"),
+            [
+                "-t",
+                "nat",
+                "-A",
+                "POSTROUTING",
+                "-s",
+                "fd42:4d41:6964:802::/64",
+                "-o",
+                "eth0",
+                "-j",
+                "MASQUERADE"
+            ]
+        );
     }
 }
