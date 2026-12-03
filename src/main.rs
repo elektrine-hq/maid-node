@@ -12,8 +12,16 @@ use maid_node::hardening::{enforce_ram_only_host, harden_process_ram};
 use maid_node::keys::NodeKeys;
 use maid_node::wireguard::{
     apply_peers, count_active_and_load, detect_public_ip_from_route, ensure_interface,
-    interface_up, read_wg_dump, remove_peers,
+    interface_up, range_to_ipv6_node_and_net, read_wg_dump, remove_peers,
 };
+
+struct SyncState {
+    last_attest_at: Option<Instant>,
+    key_registered: bool,
+    next_key_retry_at: Option<Instant>,
+    key_retry_backoff_secs: u64,
+    firewall_applied: bool,
+}
 
 #[tokio::main]
 async fn main() {
@@ -43,7 +51,7 @@ async fn run() -> Result<(), String> {
     };
 
     if cfg.ram_only {
-        enforce_ram_only_host(&cfg.state_dir)?;
+        enforce_ram_only_host(&cfg.state_dir, &hardening)?;
     }
 
     let keys = if cfg.ram_only {
@@ -52,13 +60,20 @@ async fn run() -> Result<(), String> {
         NodeKeys::load_or_generate_persistent(&cfg.wg_private_key_file())?
     };
 
-    let identity = AttestationIdentity::capture(cfg.ram_only, keys.wg_public_b64());
+    let identity = AttestationIdentity::capture(cfg.ram_only, &hardening, &keys)?;
     eprintln!(
         "INFO: initialized {} (ram_only={}, mlockall={}, rlimit_core_zero={})",
         cfg.node_name, cfg.ram_only, hardening.mlockall_active, hardening.rlimit_core_zero
     );
 
-    let mut last_attest_at: Option<Instant> = None;
+    let mut sync_state = SyncState {
+        last_attest_at: None,
+        key_registered: !cfg.ram_only,
+        next_key_retry_at: None,
+        key_retry_backoff_secs: 2,
+        firewall_applied: !cfg.manage_interface,
+    };
+
     let creds: NodeCredentials = match cfg.load_credentials()? {
         Some(existing) => {
             eprintln!(
@@ -71,8 +86,20 @@ async fn run() -> Result<(), String> {
                     .register_key(&existing, keys.wg_public_b64(), &att)
                     .await
                 {
-                    Ok(()) => last_attest_at = Some(Instant::now()),
-                    Err(err) => eprintln!("WARN: {err}"),
+                    Ok(()) => {
+                        sync_state.key_registered = true;
+                        sync_state.last_attest_at = Some(Instant::now());
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "WARN: {err}; will retry register-key before bringing up {}",
+                            cfg.wg_interface
+                        );
+                        sync_state.key_registered = false;
+                        sync_state.next_key_retry_at = Some(
+                            Instant::now() + Duration::from_secs(sync_state.key_retry_backoff_secs),
+                        );
+                    }
                 }
             }
             existing
@@ -94,7 +121,8 @@ async fn run() -> Result<(), String> {
             cfg.save_credentials(&created)?;
             cfg.scrub_fleet_registration_key();
             if cfg.ram_only {
-                last_attest_at = Some(Instant::now());
+                sync_state.key_registered = true;
+                sync_state.last_attest_at = Some(Instant::now());
             }
             created
         }
@@ -129,12 +157,12 @@ async fn run() -> Result<(), String> {
                     &creds,
                     &keys,
                     &identity,
-                    &mut last_attest_at,
+                    &mut sync_state,
                     &mut dns_handle,
                 ).await;
             }
             _ = wake_notify.notified() => {
-                reconcile_fast(&cfg, &client, &creds, &keys).await;
+                reconcile_fast(&cfg, &client, &creds, &keys, &identity, &mut sync_state).await;
             }
             _ = shutdown_signal() => {
                 eprintln!("INFO: shutting down");
@@ -152,15 +180,55 @@ async fn run() -> Result<(), String> {
     Ok(())
 }
 
+async fn ensure_key_registered(
+    cfg: &Config,
+    client: &ControlPlaneClient,
+    creds: &NodeCredentials,
+    keys: &NodeKeys,
+    identity: &AttestationIdentity,
+    state: &mut SyncState,
+) -> bool {
+    if !cfg.ram_only || state.key_registered {
+        return true;
+    }
+    if let Some(next_try) = state.next_key_retry_at
+        && Instant::now() < next_try
+    {
+        return false;
+    }
+    let att = identity.build_signed_payload(keys, &cfg.state_dir);
+    match client.register_key(creds, keys.wg_public_b64(), &att).await {
+        Ok(()) => {
+            eprintln!("INFO: ephemeral WireGuard boot key registered with control plane");
+            state.key_registered = true;
+            state.next_key_retry_at = None;
+            state.key_retry_backoff_secs = 2;
+            state.last_attest_at = Some(Instant::now());
+            true
+        }
+        Err(err) => {
+            let delay = state.key_retry_backoff_secs;
+            eprintln!("WARN: register-key retry failed ({err}); retrying in {delay}s");
+            state.next_key_retry_at = Some(Instant::now() + Duration::from_secs(delay));
+            state.key_retry_backoff_secs = (delay * 2).min(60);
+            false
+        }
+    }
+}
+
 async fn reconcile_full(
     cfg: &Config,
     client: &ControlPlaneClient,
     creds: &NodeCredentials,
     keys: &NodeKeys,
     identity: &AttestationIdentity,
-    last_attest_at: &mut Option<Instant>,
+    state: &mut SyncState,
     dns_handle: &mut Option<DnsRelayHandle>,
 ) {
+    if !ensure_key_registered(cfg, client, creds, keys, identity, state).await {
+        return;
+    }
+
     if interface_up(&cfg.wg_interface).await {
         let stats = read_wg_dump(&cfg.wg_interface).await;
         if !stats.is_empty() {
@@ -171,7 +239,7 @@ async fn reconcile_full(
         }
     }
 
-    let Some(resp) = sync_peers(cfg, client, creds, keys, "peer sync").await else {
+    let Some(resp) = sync_peers(cfg, client, creds, keys, state, "peer sync").await else {
         return;
     };
 
@@ -195,7 +263,8 @@ async fn reconcile_full(
         count_active_and_load(&peers, now_unix, cfg.active_window_secs, cfg.max_users);
 
     let need_attest = cfg.ram_only
-        && last_attest_at
+        && state
+            .last_attest_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.attest_interval_secs));
     let attestation = need_attest.then(|| identity.build_signed_payload(keys, &cfg.state_dir));
 
@@ -205,7 +274,7 @@ async fn reconcile_full(
     {
         Ok(()) => {
             if need_attest {
-                *last_attest_at = Some(Instant::now());
+                state.last_attest_at = Some(Instant::now());
             }
         }
         Err(err) => eprintln!("WARN: heartbeat failed ({err})"),
@@ -217,8 +286,13 @@ async fn reconcile_fast(
     client: &ControlPlaneClient,
     creds: &NodeCredentials,
     keys: &NodeKeys,
+    identity: &AttestationIdentity,
+    state: &mut SyncState,
 ) {
-    let _ = sync_peers(cfg, client, creds, keys, "fast peer sync").await;
+    if !ensure_key_registered(cfg, client, creds, keys, identity, state).await {
+        return;
+    }
+    let _ = sync_peers(cfg, client, creds, keys, state, "fast peer sync").await;
 }
 
 async fn sync_peers(
@@ -226,6 +300,7 @@ async fn sync_peers(
     client: &ControlPlaneClient,
     creds: &NodeCredentials,
     keys: &NodeKeys,
+    state: &mut SyncState,
     label: &str,
 ) -> Option<PeersResponse> {
     let resp = match client.get_peers(creds).await {
@@ -236,10 +311,23 @@ async fn sync_peers(
         }
     };
 
-    if let Some(ref srv) = resp.server
-        && let Some(ref range) = srv.internal_ip_range
-        && let Err(err) =
-            ensure_interface(cfg, keys, range, srv.internal_ipv6_range.as_deref()).await
+    let Some(ref srv) = resp.server else {
+        eprintln!("WARN: peer snapshot missing server network config; skipping apply");
+        return None;
+    };
+    let Some(ref range) = srv.internal_ip_range else {
+        eprintln!("WARN: peer snapshot missing internal_ip_range; skipping apply");
+        return None;
+    };
+
+    if let Err(err) = ensure_interface(
+        cfg,
+        keys,
+        range,
+        srv.internal_ipv6_range.as_deref(),
+        &mut state.firewall_applied,
+    )
+    .await
     {
         eprintln!("WARN: interface setup failed: {err}");
         return None;
@@ -250,7 +338,21 @@ async fn sync_peers(
         return None;
     }
 
-    apply_peers(&cfg.wg_interface, &resp.peers, &resp.remove_peers).await;
+    let active_v6_net = range_to_ipv6_node_and_net(
+        range,
+        srv.internal_ipv6_range.as_deref(),
+        &cfg.wg_ipv6_supernet,
+    )
+    .map(|(_, net)| net);
+
+    apply_peers(
+        &cfg.wg_interface,
+        range,
+        active_v6_net.as_deref(),
+        &resp.peers,
+        &resp.remove_peers,
+    )
+    .await;
     Some(resp)
 }
 

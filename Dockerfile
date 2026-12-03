@@ -18,6 +18,17 @@ COPY src/ ./src/
 RUN find src -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
  && cargo build --locked --release --bin maid-node
 
+FROM scratch AS export
+COPY --from=builder /build/target/release/maid-node /usr/local/bin/maid-node
+
 FROM ${DEBIAN_IMAGE} AS runtime
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      iproute2 \
+      iptables \
+      procps \
+      wireguard-tools \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/maid-node /usr/local/bin/maid-node
 ENTRYPOINT ["/usr/local/bin/maid-node"]

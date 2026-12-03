@@ -1,14 +1,22 @@
 use std::collections::HashSet;
+use std::env;
+use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::process::Stdio;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use data_encoding::BASE64;
 use tokio::process::Command;
 use zeroize::Zeroizing;
 
 use crate::client::{DesiredPeer, PeerStatReport, RemovePeer};
-use crate::config::Config;
+use crate::config::{Config, validate_interface_name};
 use crate::keys::NodeKeys;
+
+const IPTABLES_WAIT_SECS: &str = "5";
 
 const BLOCKED_IPV4_CIDRS: &[&str] = &[
     "0.0.0.0/8",
@@ -46,33 +54,47 @@ pub fn valid_wg_key(key: &str) -> bool {
         .is_ok_and(|raw| raw.len() == 32)
 }
 
+fn parse_ascii_prefix(prefix: &str) -> Option<u8> {
+    if prefix.is_empty() || prefix.len() > 3 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    prefix.parse::<u8>().ok()
+}
+
+fn parse_ipv4_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
+    if cidr.starts_with('-') {
+        return None;
+    }
+    let (addr, prefix) = cidr.split_once('/')?;
+    let ip: Ipv4Addr = addr.parse().ok()?;
+    let p = parse_ascii_prefix(prefix)?;
+    if (8..=32).contains(&p) {
+        Some((ip, p))
+    } else {
+        None
+    }
+}
+
+fn parse_ipv6_cidr(cidr: &str) -> Option<(Ipv6Addr, u8)> {
+    if cidr.starts_with('-') {
+        return None;
+    }
+    let (addr, prefix) = cidr.split_once('/')?;
+    let ip: Ipv6Addr = addr.parse().ok()?;
+    let p = parse_ascii_prefix(prefix)?;
+    if (16..=128).contains(&p) {
+        Some((ip, p))
+    } else {
+        None
+    }
+}
+
 pub fn valid_ipv4_cidr(cidr: &str) -> bool {
-    let Some((addr, prefix)) = cidr.split_once('/') else {
-        return false;
-    };
-    let Ok(_ip) = addr.parse::<Ipv4Addr>() else {
-        return false;
-    };
-    let Ok(p) = prefix.parse::<u8>() else {
-        return false;
-    };
-    (8..=32).contains(&p)
+    parse_ipv4_cidr(cidr).is_some()
 }
 
 pub fn valid_ipv6_cidr(cidr: &str) -> bool {
-    if cidr.starts_with('-') {
-        return false;
-    }
-    let Some((addr, prefix)) = cidr.split_once('/') else {
-        return false;
-    };
-    let Ok(_ip) = addr.parse::<Ipv6Addr>() else {
-        return false;
-    };
-    let Ok(p) = prefix.parse::<u8>() else {
-        return false;
-    };
-    (16..=128).contains(&p)
+    parse_ipv6_cidr(cidr).is_some()
 }
 
 pub fn valid_peer_allowed_ips(allowed: &str) -> bool {
@@ -81,7 +103,12 @@ pub fn valid_peer_allowed_ips(allowed: &str) -> bool {
     }
     let mut count = 0usize;
     for item in allowed.split(',') {
-        if item.is_empty() || (!valid_ipv4_cidr(item) && !valid_ipv6_cidr(item)) {
+        if item.is_empty() {
+            return false;
+        }
+        let valid_v4_host = parse_ipv4_cidr(item).is_some_and(|(_, p)| p == 32);
+        let valid_v6_host = parse_ipv6_cidr(item).is_some_and(|(_, p)| p == 128);
+        if !valid_v4_host && !valid_v6_host {
             return false;
         }
         count += 1;
@@ -89,15 +116,103 @@ pub fn valid_peer_allowed_ips(allowed: &str) -> bool {
     count > 0
 }
 
+pub fn valid_peer_allowed_ips_for_ranges(
+    allowed: &str,
+    ipv4_range: &str,
+    ipv6_range: Option<&str>,
+) -> bool {
+    if !valid_peer_allowed_ips(allowed) {
+        return false;
+    }
+    let Some((v4_net_ip, v4_prefix)) = parse_ipv4_cidr(ipv4_range) else {
+        return false;
+    };
+    if v4_prefix >= 31 {
+        return false;
+    }
+    let v4_mask = u32::MAX << (32 - v4_prefix);
+    let v4_net = u32::from(v4_net_ip) & v4_mask;
+    let v4_gw = v4_net + 1;
+    let v4_bcast = v4_net | !v4_mask;
+
+    let v6_bounds = ipv6_range.and_then(|r| {
+        let (ip, prefix) = parse_ipv6_cidr(r)?;
+        if prefix >= 127 {
+            return None;
+        }
+        let mask = u128::MAX << (128 - prefix);
+        let net = u128::from(ip) & mask;
+        let gw = net | 1;
+        Some((net, mask, gw))
+    });
+
+    for item in allowed.split(',') {
+        if let Some((ip, 32)) = parse_ipv4_cidr(item) {
+            let ip_u32 = u32::from(ip);
+            if (ip_u32 & v4_mask) != v4_net
+                || ip_u32 == v4_net
+                || ip_u32 == v4_gw
+                || ip_u32 == v4_bcast
+            {
+                return false;
+            }
+        } else if let Some((ip, 128)) = parse_ipv6_cidr(item) {
+            let Some((v6_net, v6_mask, v6_gw)) = v6_bounds else {
+                return false;
+            };
+            let ip_u128 = u128::from(ip);
+            if (ip_u128 & v6_mask) != v6_net || ip_u128 == v6_net || ip_u128 == v6_gw {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn range_to_node_addr(range: &str) -> Result<String, String> {
-    let (net, prefix) = range
-        .split_once('/')
+    let (ip, prefix) = parse_ipv4_cidr(range)
+        .filter(|(_, p)| *p <= 30)
         .ok_or_else(|| format!("invalid IPv4 range: {range}"))?;
-    let ip: Ipv4Addr = net
-        .parse()
-        .map_err(|_| format!("invalid IPv4 address in range: {range}"))?;
-    let [a, b, c, _] = ip.octets();
-    Ok(format!("{a}.{b}.{c}.1/{prefix}"))
+    let mask = u32::MAX << (32 - prefix);
+    let net = u32::from(ip) & mask;
+    let gw = Ipv4Addr::from(net + 1);
+    Ok(format!("{gw}/{prefix}"))
+}
+
+pub fn range_to_ipv6_node_and_net(
+    ipv4_range: &str,
+    ipv6_range: Option<&str>,
+    supernet: &str,
+) -> Option<(String, String)> {
+    if let Some(v6) = ipv6_range {
+        let (ip, prefix) = parse_ipv6_cidr(v6)?;
+        if prefix >= 127 {
+            return None;
+        }
+        let mask = u128::MAX << (128 - prefix);
+        let net_u128 = u128::from(ip) & mask;
+        let net_addr = Ipv6Addr::from(net_u128);
+        let gw_addr = Ipv6Addr::from(net_u128 | 1);
+        return Some((
+            format!("{gw_addr}/{prefix}"),
+            format!("{net_addr}/{prefix}"),
+        ));
+    }
+    let (super_ip, super_prefix) = parse_ipv6_cidr(supernet)?;
+    if super_prefix > 48 {
+        return None;
+    }
+    let (v4_ip, _) = parse_ipv4_cidr(ipv4_range)?;
+    let [_, b, c, _] = v4_ip.octets();
+    let subnet_id = ((b as u128) * 256 + (c as u128)) & 0xFFFF;
+    let mask48 = u128::MAX << (128 - 48);
+    let base_net = u128::from(super_ip) & mask48;
+    let net_u128 = base_net | (subnet_id << 64);
+    let net_addr = Ipv6Addr::from(net_u128);
+    let gw_addr = Ipv6Addr::from(net_u128 | 1);
+    Some((format!("{gw_addr}/64"), format!("{net_addr}/64")))
 }
 
 pub fn range_to_ipv6_node_addr(
@@ -105,17 +220,7 @@ pub fn range_to_ipv6_node_addr(
     ipv6_range: Option<&str>,
     supernet: &str,
 ) -> Option<String> {
-    if let Some(v6) = ipv6_range
-        && let Some((base, prefix)) = v6.split_once("::/")
-    {
-        return Some(format!("{base}::1/{prefix}"));
-    }
-    let prefix6 = supernet.split("::").next()?;
-    let (net, _) = ipv4_range.split_once('/')?;
-    let ip: Ipv4Addr = net.parse().ok()?;
-    let [_, b, c, _] = ip.octets();
-    let subnet_hex = format!("{:x}", ((b as u32) * 256 + (c as u32)) & 0xFFFF);
-    Some(format!("{prefix6}:{subnet_hex}::1/64"))
+    range_to_ipv6_node_and_net(ipv4_range, ipv6_range, supernet).map(|(gw, _)| gw)
 }
 
 pub async fn detect_public_ip_from_route() -> Option<String> {
@@ -191,11 +296,15 @@ pub async fn ensure_interface(
     keys: &NodeKeys,
     range: &str,
     ipv6_range: Option<&str>,
+    firewall_applied: &mut bool,
 ) -> Result<(), String> {
     if !cfg.manage_interface {
+        *firewall_applied = true;
         return Ok(());
     }
-    if interface_up(&cfg.wg_interface).await
+    validate_interface_name(&cfg.wg_interface)?;
+    if *firewall_applied
+        && interface_up(&cfg.wg_interface).await
         && interface_public_key(&cfg.wg_interface).await.as_deref() == Some(keys.wg_public_b64())
     {
         return Ok(());
@@ -218,20 +327,20 @@ pub async fn ensure_interface(
     if !valid_ipv4_cidr(&node_addr) {
         return Err(format!("invalid derived node address: {node_addr}"));
     }
-    let node_addr6 = range_to_ipv6_node_addr(range, clean_v6_range, &cfg.wg_ipv6_supernet)
-        .filter(|addr| valid_ipv6_cidr(addr));
+    let v6_pair = range_to_ipv6_node_and_net(range, clean_v6_range, &cfg.wg_ipv6_supernet)
+        .filter(|(addr, net)| valid_ipv6_cidr(addr) && valid_ipv6_cidr(net));
+    let node_addr6 = v6_pair.as_ref().map(|(gw, _)| gw.as_str());
+    let nat_v6_net = v6_pair.as_ref().map(|(_, net)| net.as_str());
 
     eprintln!(
         "INFO: bringing up {} at {}{} (listen {})",
         cfg.wg_interface,
         node_addr,
-        node_addr6
-            .as_ref()
-            .map(|a| format!(" (+{a})"))
-            .unwrap_or_default(),
+        node_addr6.map(|a| format!(" (+{a})")).unwrap_or_default(),
         cfg.listen_port
     );
 
+    // Ensure interface exists, private key and addresses are configured while still DOWN.
     let _ = run_cmd(
         "ip",
         &["link", "add", "dev", &cfg.wg_interface, "type", "wireguard"],
@@ -241,16 +350,17 @@ pub async fn ensure_interface(
     let priv_secret = keys.wg_private_line();
     let priv_fd = SecretFd::new("maid-wg-priv", &priv_secret)?;
     let listen_port = cfg.listen_port.to_string();
-    let wg_res = run_cmd(
+    let wg_res = run_cmd_with_secret_stdin(
         "wg",
         &[
             "set",
             &cfg.wg_interface,
             "private-key",
-            &priv_fd.proc_path(),
+            &priv_fd.child_stdin_path(),
             "listen-port",
             &listen_port,
         ],
+        &priv_fd,
     )
     .await;
     drop(priv_fd);
@@ -261,23 +371,26 @@ pub async fn ensure_interface(
         &["address", "replace", &node_addr, "dev", &cfg.wg_interface],
     )
     .await?;
-    if let Some(ref addr6) = node_addr6 {
-        let _ = run_cmd(
+    if let Some(addr6) = node_addr6 {
+        run_cmd(
             "ip",
             &["-6", "address", "replace", addr6, "dev", &cfg.wg_interface],
         )
-        .await;
+        .await?;
     }
-    run_cmd("ip", &["link", "set", &cfg.wg_interface, "up"]).await?;
 
-    enable_forwarding_and_nat(
-        cfg,
-        range,
-        clean_v6_range,
-        node_addr6.as_deref(),
-        &node_addr,
-    )
-    .await;
+    // Fail closed: install INPUT/FORWARD DROP isolation rules and NAT BEFORE bringing
+    // wg0 UP and BEFORE enabling kernel IP forwarding.
+    *firewall_applied = false;
+    if let Err(err) =
+        enable_forwarding_and_nat(cfg, range, nat_v6_net, node_addr6, &node_addr).await
+    {
+        let _ = run_cmd("ip", &["link", "set", &cfg.wg_interface, "down"]).await;
+        return Err(err);
+    }
+
+    run_cmd("ip", &["link", "set", &cfg.wg_interface, "up"]).await?;
+    *firewall_applied = true;
 
     Ok(())
 }
@@ -285,102 +398,260 @@ pub async fn ensure_interface(
 async fn enable_forwarding_and_nat(
     cfg: &Config,
     range: &str,
-    ipv6_range: Option<&str>,
+    v6_net: Option<&str>,
     node_addr6: Option<&str>,
     node_addr: &str,
-) {
+) -> Result<(), String> {
     let egress = match cfg.egress_interface.clone() {
         Some(e) => Some(e),
         None => detect_egress_interface(false).await,
     };
-    let Some(egress) = egress.filter(|e| !e.is_empty() && e != &cfg.wg_interface) else {
-        eprintln!("WARN: no valid egress interface detected; skipping NAT");
-        return;
-    };
+    let egress = egress
+        .filter(|e| validate_interface_name(e).is_ok() && e != &cfg.wg_interface)
+        .ok_or_else(|| {
+            "no valid IPv4 egress interface detected; refusing to bring up VPN without isolation"
+                .to_string()
+        })?;
+
+    if !cmd_exists("iptables") {
+        return Err(
+            "iptables not found in PATH; refusing to bring up VPN without firewall isolation"
+                .to_string(),
+        );
+    }
 
     let gw_ip = node_addr.split('/').next().unwrap_or("");
     let gw_ip6 = node_addr6.and_then(|a| a.split('/').next());
     let pq_port = cfg.pq_psk_port.to_string();
 
-    let _ = run_cmd("sysctl", &["-q", "-w", "net.ipv4.ip_forward=1"]).await;
-    if node_addr6.is_some() {
-        let _ = run_cmd("sysctl", &["-q", "-w", "net.ipv6.conf.all.forwarding=1"]).await;
+    // --- IPv4 firewall & isolation (fail-closed) ---
+    flush_iptables_rule(
+        "iptables",
+        &["-D", "FORWARD", "-i", &cfg.wg_interface, "-j", "ACCEPT"],
+    )
+    .await;
+    flush_iptables_rule(
+        "iptables",
+        &["-D", "FORWARD", "-o", &cfg.wg_interface, "-j", "ACCEPT"],
+    )
+    .await;
+
+    let nat_check = masquerade_args("-C", range, &egress);
+    if run_iptables("iptables", &nat_check).await.is_err() {
+        let nat_add = masquerade_args("-A", range, &egress);
+        run_iptables("iptables", &nat_add).await.map_err(|err| {
+            format!("failed to add IPv4 NAT MASQUERADE for {range} via {egress}: {err}")
+        })?;
+        eprintln!("INFO: added NAT MASQUERADE for {range} via {egress}");
     }
 
-    if cmd_exists("iptables").await {
-        flush_rule(
-            "iptables",
-            &["-D", "FORWARD", "-i", &cfg.wg_interface, "-j", "ACCEPT"],
-        )
-        .await;
-        flush_rule(
-            "iptables",
-            &["-D", "FORWARD", "-o", &cfg.wg_interface, "-j", "ACCEPT"],
-        )
-        .await;
+    ensure_rule_top(
+        "iptables",
+        "FORWARD",
+        &["-i", &cfg.wg_interface, "-o", &egress, "-j", "ACCEPT"],
+    )
+    .await?;
+    ensure_rule_top(
+        "iptables",
+        "FORWARD",
+        &[
+            "-i",
+            &egress,
+            "-o",
+            &cfg.wg_interface,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "RELATED,ESTABLISHED",
+            "-j",
+            "ACCEPT",
+        ],
+    )
+    .await?;
 
-        let nat_check = masquerade_args("-C", range, &egress);
-        if run_cmd("iptables", &nat_check).await.is_err() {
-            let nat_add = masquerade_args("-A", range, &egress);
-            match run_cmd("iptables", &nat_add).await {
-                Ok(_) => eprintln!("INFO: added NAT MASQUERADE for {range} via {egress}"),
-                Err(err) => eprintln!(
-                    "WARN: failed to add IPv4 NAT MASQUERADE for {range} via {egress}: {err}"
-                ),
-            }
-        }
-
-        ensure_rule_top(
-            "iptables",
-            "FORWARD",
-            &["-i", &cfg.wg_interface, "-o", &egress, "-j", "ACCEPT"],
-        )
-        .await;
-        ensure_rule_top(
-            "iptables",
-            "FORWARD",
-            &[
-                "-i",
-                &egress,
-                "-o",
-                &cfg.wg_interface,
-                "-m",
-                "conntrack",
-                "--ctstate",
-                "RELATED,ESTABLISHED",
-                "-j",
-                "ACCEPT",
-            ],
-        )
-        .await;
-
-        flush_rule(
-            "iptables",
-            &["-D", "INPUT", "-i", &cfg.wg_interface, "-j", "DROP"],
-        )
-        .await;
-        flush_rule(
+    flush_iptables_rule(
+        "iptables",
+        &["-D", "INPUT", "-i", &cfg.wg_interface, "-j", "DROP"],
+    )
+    .await;
+    flush_iptables_rule(
+        "iptables",
+        &[
+            "-D",
+            "INPUT",
+            "-i",
+            &cfg.wg_interface,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "RELATED,ESTABLISHED",
+            "-j",
+            "ACCEPT",
+        ],
+    )
+    .await;
+    if !gw_ip.is_empty() {
+        flush_iptables_rule(
             "iptables",
             &[
                 "-D",
                 "INPUT",
                 "-i",
                 &cfg.wg_interface,
-                "-m",
-                "conntrack",
-                "--ctstate",
-                "RELATED,ESTABLISHED",
+                "-d",
+                gw_ip,
+                "-p",
+                "udp",
+                "--dport",
+                "53",
                 "-j",
                 "ACCEPT",
             ],
         )
         .await;
-        if !gw_ip.is_empty() {
-            flush_rule(
+        flush_iptables_rule(
+            "iptables",
+            &[
+                "-D",
+                "INPUT",
+                "-i",
+                &cfg.wg_interface,
+                "-d",
+                gw_ip,
+                "-p",
+                "tcp",
+                "--dport",
+                "53",
+                "-j",
+                "ACCEPT",
+            ],
+        )
+        .await;
+        flush_iptables_rule(
+            "iptables",
+            &[
+                "-D",
+                "INPUT",
+                "-i",
+                &cfg.wg_interface,
+                "-d",
+                gw_ip,
+                "-p",
+                "tcp",
+                "--dport",
+                &pq_port,
+                "-j",
+                "ACCEPT",
+            ],
+        )
+        .await;
+    }
+
+    for cidr in BLOCKED_IPV4_CIDRS {
+        flush_iptables_rule(
+            "iptables",
+            &[
+                "-D",
+                "FORWARD",
+                "-i",
+                &cfg.wg_interface,
+                "-d",
+                cidr,
+                "-j",
+                "DROP",
+            ],
+        )
+        .await;
+        run_iptables(
+            "iptables",
+            &[
+                "-I",
+                "FORWARD",
+                "1",
+                "-i",
+                &cfg.wg_interface,
+                "-d",
+                cidr,
+                "-j",
+                "DROP",
+            ],
+        )
+        .await
+        .map_err(|err| format!("failed to install IPv4 FORWARD DROP for {cidr}: {err}"))?;
+        flush_iptables_rule(
+            "iptables",
+            &[
+                "-D",
+                "INPUT",
+                "-i",
+                &cfg.wg_interface,
+                "-d",
+                cidr,
+                "-j",
+                "DROP",
+            ],
+        )
+        .await;
+    }
+
+    run_iptables(
+        "iptables",
+        &["-I", "INPUT", "1", "-i", &cfg.wg_interface, "-j", "DROP"],
+    )
+    .await
+    .map_err(|err| {
+        format!(
+            "failed to install IPv4 INPUT DROP on {}: {err}",
+            cfg.wg_interface
+        )
+    })?;
+    run_iptables(
+        "iptables",
+        &[
+            "-I",
+            "INPUT",
+            "1",
+            "-i",
+            &cfg.wg_interface,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "RELATED,ESTABLISHED",
+            "-j",
+            "ACCEPT",
+        ],
+    )
+    .await
+    .map_err(|err| format!("failed to install IPv4 INPUT ESTABLISHED rule: {err}"))?;
+
+    if !gw_ip.is_empty() {
+        run_iptables(
+            "iptables",
+            &[
+                "-I",
+                "INPUT",
+                "1",
+                "-i",
+                &cfg.wg_interface,
+                "-d",
+                gw_ip,
+                "-p",
+                "tcp",
+                "--dport",
+                &pq_port,
+                "-j",
+                "ACCEPT",
+            ],
+        )
+        .await
+        .map_err(|err| format!("failed to install IPv4 PQ PSK INPUT rule: {err}"))?;
+        if cfg.dns_filtering_relay {
+            run_iptables(
                 "iptables",
                 &[
-                    "-D",
+                    "-I",
                     "INPUT",
+                    "1",
                     "-i",
                     &cfg.wg_interface,
                     "-d",
@@ -393,12 +664,14 @@ async fn enable_forwarding_and_nat(
                     "ACCEPT",
                 ],
             )
-            .await;
-            flush_rule(
+            .await
+            .map_err(|err| format!("failed to install IPv4 DNS UDP INPUT rule: {err}"))?;
+            run_iptables(
                 "iptables",
                 &[
-                    "-D",
+                    "-I",
                     "INPUT",
+                    "1",
                     "-i",
                     &cfg.wg_interface,
                     "-d",
@@ -411,162 +684,21 @@ async fn enable_forwarding_and_nat(
                     "ACCEPT",
                 ],
             )
-            .await;
-            flush_rule(
-                "iptables",
-                &[
-                    "-D",
-                    "INPUT",
-                    "-i",
-                    &cfg.wg_interface,
-                    "-d",
-                    gw_ip,
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    &pq_port,
-                    "-j",
-                    "ACCEPT",
-                ],
-            )
-            .await;
+            .await
+            .map_err(|err| format!("failed to install IPv4 DNS TCP INPUT rule: {err}"))?;
         }
-
-        for cidr in BLOCKED_IPV4_CIDRS {
-            flush_rule(
-                "iptables",
-                &[
-                    "-D",
-                    "FORWARD",
-                    "-i",
-                    &cfg.wg_interface,
-                    "-d",
-                    cidr,
-                    "-j",
-                    "DROP",
-                ],
-            )
-            .await;
-            let _ = run_cmd(
-                "iptables",
-                &[
-                    "-I",
-                    "FORWARD",
-                    "1",
-                    "-i",
-                    &cfg.wg_interface,
-                    "-d",
-                    cidr,
-                    "-j",
-                    "DROP",
-                ],
-            )
-            .await;
-            flush_rule(
-                "iptables",
-                &[
-                    "-D",
-                    "INPUT",
-                    "-i",
-                    &cfg.wg_interface,
-                    "-d",
-                    cidr,
-                    "-j",
-                    "DROP",
-                ],
-            )
-            .await;
-        }
-
-        let _ = run_cmd(
-            "iptables",
-            &["-I", "INPUT", "1", "-i", &cfg.wg_interface, "-j", "DROP"],
-        )
-        .await;
-        let _ = run_cmd(
-            "iptables",
-            &[
-                "-I",
-                "INPUT",
-                "1",
-                "-i",
-                &cfg.wg_interface,
-                "-m",
-                "conntrack",
-                "--ctstate",
-                "RELATED,ESTABLISHED",
-                "-j",
-                "ACCEPT",
-            ],
-        )
-        .await;
-
-        if !gw_ip.is_empty() {
-            let _ = run_cmd(
-                "iptables",
-                &[
-                    "-I",
-                    "INPUT",
-                    "1",
-                    "-i",
-                    &cfg.wg_interface,
-                    "-d",
-                    gw_ip,
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    &pq_port,
-                    "-j",
-                    "ACCEPT",
-                ],
-            )
-            .await;
-            if cfg.dns_filtering_relay {
-                let _ = run_cmd(
-                    "iptables",
-                    &[
-                        "-I",
-                        "INPUT",
-                        "1",
-                        "-i",
-                        &cfg.wg_interface,
-                        "-d",
-                        gw_ip,
-                        "-p",
-                        "udp",
-                        "--dport",
-                        "53",
-                        "-j",
-                        "ACCEPT",
-                    ],
-                )
-                .await;
-                let _ = run_cmd(
-                    "iptables",
-                    &[
-                        "-I",
-                        "INPUT",
-                        "1",
-                        "-i",
-                        &cfg.wg_interface,
-                        "-d",
-                        gw_ip,
-                        "-p",
-                        "tcp",
-                        "--dport",
-                        "53",
-                        "-j",
-                        "ACCEPT",
-                    ],
-                )
-                .await;
-            }
-        }
-    } else {
-        eprintln!("WARN: iptables not found; configure NAT for {range} via {egress} manually");
     }
 
-    if cmd_exists("ip6tables").await {
+    // --- IPv6 firewall & isolation (fail-closed when IPv6 is configured or ip6tables exists) ---
+    let has_ip6tables = cmd_exists("ip6tables");
+    if node_addr6.is_some() && !has_ip6tables {
+        return Err(
+            "ip6tables not found in PATH while IPv6 tunnel address is configured; refusing fail-open setup"
+                .to_string(),
+        );
+    }
+
+    if has_ip6tables {
         let egress6 = match cfg
             .egress_interface6
             .clone()
@@ -575,27 +707,23 @@ async fn enable_forwarding_and_nat(
             Some(e) => Some(e),
             None => detect_egress_interface(true).await,
         };
-        let v6_net = ipv6_range.or(node_addr6);
-        if let (Some(v6_net), Some(egress6)) = (
-            v6_net,
-            egress6.filter(|e| !e.is_empty() && e != &cfg.wg_interface),
-        ) {
+        let valid_egress6 =
+            egress6.filter(|e| validate_interface_name(e).is_ok() && e != &cfg.wg_interface);
+        if let (Some(v6_net), Some(egress6)) = (v6_net, valid_egress6) {
             let nat_check = masquerade_args("-C", v6_net, &egress6);
-            if run_cmd("ip6tables", &nat_check).await.is_err() {
+            if run_iptables("ip6tables", &nat_check).await.is_err() {
                 let nat_add = masquerade_args("-A", v6_net, &egress6);
-                match run_cmd("ip6tables", &nat_add).await {
-                    Ok(_) => eprintln!("INFO: added IPv6 NAT MASQUERADE for {v6_net} via {egress6}"),
-                    Err(err) => eprintln!(
-                        "WARN: failed to add IPv6 NAT MASQUERADE for {v6_net} via {egress6}: {err}"
-                    ),
-                }
+                run_iptables("ip6tables", &nat_add).await.map_err(|err| {
+                    format!("failed to add IPv6 NAT MASQUERADE for {v6_net} via {egress6}: {err}")
+                })?;
+                eprintln!("INFO: added IPv6 NAT MASQUERADE for {v6_net} via {egress6}");
             }
             ensure_rule_top(
                 "ip6tables",
                 "FORWARD",
                 &["-i", &cfg.wg_interface, "-o", &egress6, "-j", "ACCEPT"],
             )
-            .await;
+            .await?;
             ensure_rule_top(
                 "ip6tables",
                 "FORWARD",
@@ -612,15 +740,15 @@ async fn enable_forwarding_and_nat(
                     "ACCEPT",
                 ],
             )
-            .await;
+            .await?;
         }
 
-        flush_rule(
+        flush_iptables_rule(
             "ip6tables",
             &["-D", "INPUT", "-i", &cfg.wg_interface, "-j", "DROP"],
         )
         .await;
-        flush_rule(
+        flush_iptables_rule(
             "ip6tables",
             &[
                 "-D",
@@ -637,7 +765,7 @@ async fn enable_forwarding_and_nat(
         )
         .await;
         if let Some(gw6) = gw_ip6 {
-            flush_rule(
+            flush_iptables_rule(
                 "ip6tables",
                 &[
                     "-D",
@@ -657,7 +785,7 @@ async fn enable_forwarding_and_nat(
             .await;
         }
         for cidr in BLOCKED_IPV6_CIDRS {
-            flush_rule(
+            flush_iptables_rule(
                 "ip6tables",
                 &[
                     "-D",
@@ -671,7 +799,7 @@ async fn enable_forwarding_and_nat(
                 ],
             )
             .await;
-            let _ = run_cmd(
+            run_iptables(
                 "ip6tables",
                 &[
                     "-I",
@@ -685,8 +813,9 @@ async fn enable_forwarding_and_nat(
                     "DROP",
                 ],
             )
-            .await;
-            flush_rule(
+            .await
+            .map_err(|err| format!("failed to install IPv6 FORWARD DROP for {cidr}: {err}"))?;
+            flush_iptables_rule(
                 "ip6tables",
                 &[
                     "-D",
@@ -701,12 +830,18 @@ async fn enable_forwarding_and_nat(
             )
             .await;
         }
-        let _ = run_cmd(
+        run_iptables(
             "ip6tables",
             &["-I", "INPUT", "1", "-i", &cfg.wg_interface, "-j", "DROP"],
         )
-        .await;
-        let _ = run_cmd(
+        .await
+        .map_err(|err| {
+            format!(
+                "failed to install IPv6 INPUT DROP on {}: {err}",
+                cfg.wg_interface
+            )
+        })?;
+        run_iptables(
             "ip6tables",
             &[
                 "-I",
@@ -722,9 +857,10 @@ async fn enable_forwarding_and_nat(
                 "ACCEPT",
             ],
         )
-        .await;
+        .await
+        .map_err(|err| format!("failed to install IPv6 INPUT ESTABLISHED rule: {err}"))?;
         if let Some(gw6) = gw_ip6 {
-            let _ = run_cmd(
+            run_iptables(
                 "ip6tables",
                 &[
                     "-I",
@@ -742,13 +878,48 @@ async fn enable_forwarding_and_nat(
                     "ACCEPT",
                 ],
             )
-            .await;
+            .await
+            .map_err(|err| format!("failed to install IPv6 PQ PSK INPUT rule: {err}"))?;
         }
     }
+
+    // Enable kernel forwarding ONLY after all DROP/isolation/NAT rules are in place.
+    run_cmd("sysctl", &["-q", "-w", "net.ipv4.ip_forward=1"])
+        .await
+        .map_err(|err| format!("failed to enable net.ipv4.ip_forward: {err}"))?;
+    if node_addr6.is_some() {
+        run_cmd("sysctl", &["-q", "-w", "net.ipv6.conf.all.forwarding=1"])
+            .await
+            .map_err(|err| format!("failed to enable net.ipv6.conf.all.forwarding: {err}"))?;
+    }
+
+    Ok(())
+}
+
+fn build_wg_set_peer_args(
+    wg_interface: &str,
+    public_key: &str,
+    allowed: &str,
+    psk_path: Option<&str>,
+) -> Vec<String> {
+    vec![
+        "set".to_string(),
+        wg_interface.to_string(),
+        "peer".to_string(),
+        public_key.to_string(),
+        "allowed-ips".to_string(),
+        allowed.to_string(),
+        "persistent-keepalive".to_string(),
+        "25".to_string(),
+        "preshared-key".to_string(),
+        psk_path.unwrap_or("/dev/null").to_string(),
+    ]
 }
 
 pub async fn apply_peers(
     wg_interface: &str,
+    ipv4_range: &str,
+    ipv6_range: Option<&str>,
     desired: &[DesiredPeer],
     explicit_remove: &[RemovePeer],
 ) {
@@ -764,8 +935,8 @@ pub async fn apply_peers(
             .as_deref()
             .or(peer.allocated_ip.as_deref())
             .unwrap_or("");
-        if !valid_peer_allowed_ips(allowed) {
-            eprintln!("WARN: skipping peer with invalid allowed_ips");
+        if !valid_peer_allowed_ips_for_ranges(allowed, ipv4_range, ipv6_range) {
+            eprintln!("WARN: skipping peer with invalid or out-of-range allowed_ips");
             continue;
         }
         if let Some(ref psk) = peer.preshared_key
@@ -778,19 +949,8 @@ pub async fn apply_peers(
 
         desired_set.insert(peer.public_key.clone());
 
-        let mut args = vec![
-            "set".to_string(),
-            wg_interface.to_string(),
-            "peer".to_string(),
-            peer.public_key.clone(),
-            "allowed-ips".to_string(),
-            allowed.to_string(),
-            "persistent-keepalive".to_string(),
-            "25".to_string(),
-        ];
-
-        let mut _psk_guard: Option<SecretFd> = None;
-        if let Some(ref psk) = peer.preshared_key
+        let mut psk_guard: Option<SecretFd> = None;
+        let psk_path = if let Some(ref psk) = peer.preshared_key
             && !psk.is_empty()
         {
             let mut secret = Zeroizing::new(Vec::with_capacity(psk.len() + 1));
@@ -798,19 +958,29 @@ pub async fn apply_peers(
             secret.push(b'\n');
             match SecretFd::new("maid-wg-psk", &secret) {
                 Ok(fd) => {
-                    args.push("preshared-key".to_string());
-                    args.push(fd.proc_path());
-                    _psk_guard = Some(fd);
+                    let path = fd.child_stdin_path();
+                    psk_guard = Some(fd);
+                    Some(path)
                 }
                 Err(e) => {
                     eprintln!("WARN: failed to prepare preshared key memfd: {e}");
                     continue;
                 }
             }
-        }
+        } else {
+            None
+        };
 
+        let args =
+            build_wg_set_peer_args(wg_interface, &peer.public_key, allowed, psk_path.as_deref());
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        if let Err(e) = run_cmd("wg", &arg_refs).await {
+        let res = if let Some(ref fd) = psk_guard {
+            run_cmd_with_secret_stdin("wg", &arg_refs, fd).await
+        } else {
+            run_cmd("wg", &arg_refs).await
+        };
+        drop(psk_guard);
+        if let Err(e) = res {
             eprintln!("WARN: wg set failed for peer ({e}); continuing");
         }
     }
@@ -905,6 +1075,8 @@ pub fn count_active_and_load(
 struct SecretFd {
     #[cfg(target_os = "linux")]
     fd: std::os::fd::RawFd,
+    #[cfg(target_os = "linux")]
+    len: usize,
     #[cfg(not(target_os = "linux"))]
     _phantom: (),
 }
@@ -914,8 +1086,9 @@ impl SecretFd {
     fn new(name: &str, data: &[u8]) -> Result<Self, String> {
         use std::ffi::CString;
         let cname = CString::new(name).map_err(|_| "invalid memfd name".to_string())?;
-        // SAFETY: Valid NUL-terminated string, flags=0 so child `wg` inherits fd via /proc/self/fd.
-        let fd = unsafe { libc::memfd_create(cname.as_ptr(), 0) };
+        // SAFETY: Valid NUL-terminated string; MFD_CLOEXEC prevents leaking secret fds to
+        // unrelated child processes. The specific `wg` child receives a dup2 on fd 0 only.
+        let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             return Err(format!(
                 "memfd_create failed: {}",
@@ -934,8 +1107,7 @@ impl SecretFd {
                 )
             };
             if n <= 0 {
-                // SAFETY: Closing invalid/errored fd.
-                unsafe { libc::close(fd) };
+                zero_truncate_and_close_fd(fd, offset);
                 return Err(format!(
                     "memfd write failed: {}",
                     std::io::Error::last_os_error()
@@ -945,14 +1117,16 @@ impl SecretFd {
         }
         // SAFETY: Rewinding open memfd to start before child process reads it.
         if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
-            // SAFETY: Closing errored fd.
-            unsafe { libc::close(fd) };
+            zero_truncate_and_close_fd(fd, data.len());
             return Err(format!(
                 "memfd lseek failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        Ok(Self { fd })
+        Ok(Self {
+            fd,
+            len: data.len(),
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -960,31 +1134,64 @@ impl SecretFd {
         Err("WireGuard memfd secrets require Linux".to_string())
     }
 
-    fn proc_path(&self) -> String {
-        #[cfg(target_os = "linux")]
-        {
-            format!("/proc/self/fd/{}", self.fd)
+    fn child_stdin_path(&self) -> String {
+        "/proc/self/fd/0".to_string()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_clone_stdio(&self) -> Result<Stdio, String> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: self.fd is open; F_DUPFD_CLOEXEC duplicates it safely with CLOEXEC set.
+        let dup_fd = unsafe { libc::fcntl(self.fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(format!(
+                "fcntl(F_DUPFD_CLOEXEC) failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            String::new()
+        // SAFETY: dup_fd is a freshly duplicated fd owned exclusively by this OwnedFd.
+        let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+        Ok(Stdio::from(owned))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_clone_stdio(&self) -> Result<Stdio, String> {
+        Err("WireGuard memfd secrets require Linux".to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn zero_truncate_and_close_fd(fd: std::os::fd::RawFd, len: usize) {
+    // SAFETY: Overwrite shmem pages with zeros and truncate before closing.
+    unsafe {
+        if libc::lseek(fd, 0, libc::SEEK_SET) >= 0 && len > 0 {
+            let zeros = [0u8; 256];
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk = remaining.min(zeros.len());
+                let written = libc::write(fd, zeros.as_ptr().cast::<libc::c_void>(), chunk);
+                if written <= 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(written as usize);
+            }
         }
+        let _ = libc::ftruncate(fd, 0);
+        let _ = libc::close(fd);
     }
 }
 
 impl Drop for SecretFd {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        // SAFETY: `self.fd` is owned exclusively by this SecretFd and closed once on drop.
-        unsafe {
-            libc::close(self.fd);
-        }
+        zero_truncate_and_close_fd(self.fd, self.len);
     }
 }
 
 async fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
     let status = Command::new(program)
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -997,16 +1204,72 @@ async fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-async fn cmd_exists(program: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {program} >/dev/null 2>&1")])
+async fn run_cmd_with_secret_stdin(
+    program: &str,
+    args: &[&str],
+    secret: &SecretFd,
+) -> Result<(), String> {
+    let stdin = secret.try_clone_stdio()?;
+    let status = Command::new(program)
+        .args(args)
+        .stdin(stdin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .await
-        .is_ok_and(|s| s.success())
+        .map_err(|e| format!("failed to spawn {program}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} exited with {status}"))
+    }
 }
 
-async fn flush_rule(bin: &str, args: &[&str]) {
-    while run_cmd(bin, args).await.is_ok() {}
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn cmd_exists(program: &str) -> bool {
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains(std::path::MAIN_SEPARATOR) || program.contains('/') {
+        return is_executable_file(Path::new(program));
+    }
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(program)))
+}
+
+fn with_iptables_wait<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.push("-w");
+    full.push(IPTABLES_WAIT_SECS);
+    full.extend_from_slice(args);
+    full
+}
+
+async fn run_iptables(bin: &str, args: &[&str]) -> Result<(), String> {
+    let full = with_iptables_wait(args);
+    run_cmd(bin, &full).await
+}
+
+async fn flush_iptables_rule(bin: &str, args: &[&str]) {
+    while run_iptables(bin, args).await.is_ok() {}
 }
 
 fn masquerade_args<'a>(action: &'a str, range: &'a str, egress: &'a str) -> [&'a str; 10] {
@@ -1024,19 +1287,22 @@ fn masquerade_args<'a>(action: &'a str, range: &'a str, egress: &'a str) -> [&'a
     ]
 }
 
-async fn ensure_rule_top(bin: &str, chain: &str, spec: &[&str]) {
+async fn ensure_rule_top(bin: &str, chain: &str, spec: &[&str]) -> Result<(), String> {
     let mut check = Vec::with_capacity(2 + spec.len());
     check.push("-C");
     check.push(chain);
     check.extend_from_slice(spec);
-    if run_cmd(bin, &check).await.is_err() {
+    if run_iptables(bin, &check).await.is_err() {
         let mut insert = Vec::with_capacity(3 + spec.len());
         insert.push("-I");
         insert.push(chain);
         insert.push("1");
         insert.extend_from_slice(spec);
-        let _ = run_cmd(bin, &insert).await;
+        run_iptables(bin, &insert)
+            .await
+            .map_err(|err| format!("failed to install {bin} {chain} rule: {err}"))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1052,16 +1318,64 @@ mod tests {
         ));
 
         assert!(valid_ipv4_cidr("10.8.0.0/24"));
+        assert!(!valid_ipv4_cidr("10.8.0.0/+24"));
         assert!(!valid_ipv4_cidr("999.0.0.0/24"));
         assert!(!valid_ipv4_cidr("10.8.0.0/7"));
 
         assert!(valid_ipv6_cidr("fd42:4d41:6964::1/64"));
+        assert!(!valid_ipv6_cidr("fd42:4d41:6964::1/+64"));
         assert!(!valid_ipv6_cidr("-fd42::1/64"));
         assert!(!valid_ipv6_cidr("fd42::1/8"));
 
         assert!(valid_peer_allowed_ips("10.8.0.2/32,fd42::2/128"));
+        // Non-/32 and non-/128 peer allowed_ips must be rejected (MED-27).
+        assert!(!valid_peer_allowed_ips("10.8.0.0/24"));
+        assert!(!valid_peer_allowed_ips("0.0.0.0/0"));
+        assert!(!valid_peer_allowed_ips("fd42::/64"));
+        assert!(!valid_peer_allowed_ips("10.8.0.2/+32"));
         assert!(!valid_peer_allowed_ips("-j DROP"));
         assert!(!valid_peer_allowed_ips(""));
+    }
+
+    #[test]
+    fn peer_allowed_ips_for_ranges_enforces_subnet_and_forbids_reserved_hosts() {
+        let v4 = "10.8.3.0/24";
+        let v6 = Some("fd42:4d41:6964:803::/64");
+
+        assert!(valid_peer_allowed_ips_for_ranges(
+            "10.8.3.2/32,fd42:4d41:6964:803::2/128",
+            v4,
+            v6
+        ));
+        assert!(valid_peer_allowed_ips_for_ranges("10.8.3.254/32", v4, v6));
+
+        // Network (.0), gateway (.1), and broadcast (.255) forbidden.
+        assert!(!valid_peer_allowed_ips_for_ranges("10.8.3.0/32", v4, v6));
+        assert!(!valid_peer_allowed_ips_for_ranges("10.8.3.1/32", v4, v6));
+        assert!(!valid_peer_allowed_ips_for_ranges("10.8.3.255/32", v4, v6));
+        // Out of tunnel subnet forbidden.
+        assert!(!valid_peer_allowed_ips_for_ranges("10.8.4.2/32", v4, v6));
+        // IPv6 network (::), gateway (::1), out-of-range, or when IPv6 is disabled forbidden.
+        assert!(!valid_peer_allowed_ips_for_ranges(
+            "fd42:4d41:6964:803::/128",
+            v4,
+            v6
+        ));
+        assert!(!valid_peer_allowed_ips_for_ranges(
+            "fd42:4d41:6964:803::1/128",
+            v4,
+            v6
+        ));
+        assert!(!valid_peer_allowed_ips_for_ranges(
+            "fd42:4d41:6964:999::2/128",
+            v4,
+            v6
+        ));
+        assert!(!valid_peer_allowed_ips_for_ranges(
+            "fd42:4d41:6964:803::2/128",
+            v4,
+            None
+        ));
     }
 
     #[test]
@@ -1072,10 +1386,40 @@ mod tests {
             Some("fd42:4d41:6964:803::1/64")
         );
         assert_eq!(
-            range_to_ipv6_node_addr("10.8.3.0/24", Some("fd42:4d41:6964:cafe::/64"), "fd42::/48")
-                .as_deref(),
-            Some("fd42:4d41:6964:cafe::1/64")
+            range_to_ipv6_node_and_net("10.8.3.0/24", None, "fd42:4d41:6964::/48"),
+            Some((
+                "fd42:4d41:6964:803::1/64".to_string(),
+                "fd42:4d41:6964:803::/64".to_string()
+            ))
         );
+        // Non-canonical IPv6 host CIDR (without "::/") still derives exact gateway & network via bitmask.
+        assert_eq!(
+            range_to_ipv6_node_and_net(
+                "10.8.3.0/24",
+                Some("fd42:4d41:6964:cafe:0:0:0:5/64"),
+                "fd42::/48"
+            ),
+            Some((
+                "fd42:4d41:6964:cafe::1/64".to_string(),
+                "fd42:4d41:6964:cafe::/64".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn iptables_wait_flag_is_always_prepended() {
+        let args = with_iptables_wait(&["-I", "INPUT", "1", "-i", "wg0", "-j", "DROP"]);
+        assert_eq!(
+            args,
+            vec!["-w", "5", "-I", "INPUT", "1", "-i", "wg0", "-j", "DROP"]
+        );
+    }
+
+    #[test]
+    fn pure_rust_cmd_exists_finds_standard_binary_and_rejects_missing() {
+        assert!(cmd_exists("sh"));
+        assert!(!cmd_exists("definitely-not-a-real-binary-xyz-999"));
+        assert!(!cmd_exists(""));
     }
 
     #[test]
@@ -1126,6 +1470,44 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t(none)\t(none)\t10.8.0.3/32\t0\t0\
                 "eth0",
                 "-j",
                 "MASQUERADE"
+            ]
+        );
+    }
+
+    #[test]
+    fn wg_set_peer_args_explicitly_clears_stale_psk_with_dev_null() {
+        let pk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let cleared = build_wg_set_peer_args("wg0", pk, "10.8.0.2/32", None);
+        assert_eq!(
+            cleared,
+            vec![
+                "set",
+                "wg0",
+                "peer",
+                pk,
+                "allowed-ips",
+                "10.8.0.2/32",
+                "persistent-keepalive",
+                "25",
+                "preshared-key",
+                "/dev/null",
+            ]
+        );
+
+        let with_psk = build_wg_set_peer_args("wg0", pk, "10.8.0.2/32", Some("/proc/self/fd/0"));
+        assert_eq!(
+            with_psk,
+            vec![
+                "set",
+                "wg0",
+                "peer",
+                pk,
+                "allowed-ips",
+                "10.8.0.2/32",
+                "persistent-keepalive",
+                "25",
+                "preshared-key",
+                "/proc/self/fd/0",
             ]
         );
     }

@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,8 +6,14 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::Notify;
+use zeroize::Zeroizing;
 
 use crate::config::{Config, NodeCredentials};
+
+const MAX_IPIFY_BYTES: usize = 64;
+const MAX_DNS_RESPONSE_BYTES: usize = 65_535;
+const MAX_CONTROL_JSON_BYTES: usize = 64 * 1024;
+const MAX_PEERS_JSON_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ControlPlaneClient {
@@ -52,7 +58,7 @@ pub struct PeerStatReport {
     pub last_handshake: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct RegisterResponse {
     server_id: u64,
     api_key: String,
@@ -68,6 +74,104 @@ pub struct RegisterParams<'a> {
     pub public_ip: &'a str,
     pub wg_public_b64: &'a str,
     pub attestation: Option<JsonValue>,
+}
+
+pub fn is_global_unicast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_unicast_v4(v4),
+        IpAddr::V6(v6) => is_global_unicast_v6(v6),
+    }
+}
+
+fn is_global_unicast_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    if v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+    {
+        return false;
+    }
+    // 0.0.0.0/8 ("this network")
+    if o[0] == 0 {
+        return false;
+    }
+    // 100.64.0.0/10 (RFC 6598 CGNAT)
+    if o[0] == 100 && (o[1] & 0xC0) == 64 {
+        return false;
+    }
+    // 192.0.0.0/24 (IETF protocol assignments)
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+        return false;
+    }
+    // 198.18.0.0/15 (benchmarking)
+    if o[0] == 198 && (o[1] & 0xFE) == 18 {
+        return false;
+    }
+    // 240.0.0.0/4 (reserved)
+    if o[0] >= 240 {
+        return false;
+    }
+    true
+}
+
+fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    // Require IANA global unicast 2000::/3
+    if (seg[0] & 0xE000) != 0x2000 {
+        return false;
+    }
+    // Reject documentation 2001:db8::/32
+    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return false;
+    }
+    // Reject 6to4 2002::/16
+    if seg[0] == 0x2002 {
+        return false;
+    }
+    true
+}
+
+pub fn parse_global_public_ip(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IPIFY_BYTES {
+        return None;
+    }
+    let ip: IpAddr = trimmed.parse().ok()?;
+    if !is_global_unicast_ip(ip) {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "response Content-Length {len} exceeds maximum allowed {max_bytes} bytes"
+        ));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read response body: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "response body exceeds maximum allowed {max_bytes} bytes"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 impl ControlPlaneClient {
@@ -105,13 +209,9 @@ impl ControlPlaneClient {
         if !resp.status().is_success() {
             return None;
         }
-        let body = resp.text().await.ok()?;
-        let trimmed = body.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
+        let body = read_bounded_bytes(resp, MAX_IPIFY_BYTES).await.ok()?;
+        let text = std::str::from_utf8(&body).ok()?;
+        parse_global_public_ip(text)
     }
 
     pub async fn register(
@@ -149,24 +249,29 @@ impl ControlPlaneClient {
         let resp = self
             .http
             .post(&url)
-            .bearer_auth(&cfg.fleet_registration_key)
+            .bearer_auth(cfg.fleet_registration_key.as_str())
             .json(&body)
             .send()
             .await
             .map_err(|e| format!("registration request failed: {e}"))?;
 
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let raw_bytes = Zeroizing::new(
+            read_bounded_bytes(resp, MAX_CONTROL_JSON_BYTES)
+                .await
+                .map_err(|e| format!("registration response read failed: {e}"))?,
+        );
+        let text = Zeroizing::new(String::from_utf8_lossy(&raw_bytes).into_owned());
         match status.as_u16() {
             200 | 201 => {
                 let parsed: RegisterResponse = serde_json::from_str(&text)
-                    .map_err(|_| format!("registration response missing credentials: {text}"))?;
+                    .map_err(|_| "registration response missing credentials".to_string())?;
                 if parsed.server_id == 0 || parsed.api_key.is_empty() {
-                    return Err(format!("invalid credentials returned: {text}"));
+                    return Err("invalid credentials returned by registration endpoint".to_string());
                 }
                 Ok(NodeCredentials {
                     server_id: parsed.server_id,
-                    api_key: parsed.api_key,
+                    api_key: Zeroizing::new(parsed.api_key),
                 })
             }
             409 => Err(format!(
@@ -174,7 +279,10 @@ impl ControlPlaneClient {
                 cfg.state_file().display()
             )),
             401 => Err("registration rejected (401): fleet key invalid or missing".to_string()),
-            code => Err(format!("registration failed (HTTP {code}): {text}")),
+            code => Err(format!(
+                "registration failed (HTTP {code}): {}",
+                text.chars().take(256).collect::<String>()
+            )),
         }
     }
 
@@ -191,7 +299,7 @@ impl ControlPlaneClient {
         let resp = self
             .http
             .post(&url)
-            .bearer_auth(&creds.api_key)
+            .bearer_auth(creds.api_key.as_str())
             .json(&json!({
                 "public_key": wg_public_b64,
                 "attestation": attestation,
@@ -215,7 +323,7 @@ impl ControlPlaneClient {
         let resp = self
             .http
             .get(&url)
-            .bearer_auth(&creds.api_key)
+            .bearer_auth(creds.api_key.as_str())
             .send()
             .await
             .map_err(|e| format!("peer sync failed: {e}"))?;
@@ -223,8 +331,10 @@ impl ControlPlaneClient {
         if !status.is_success() {
             return Err(format!("HTTP {}", status.as_u16()));
         }
-        resp.json::<PeersResponse>()
+        let body = read_bounded_bytes(resp, MAX_PEERS_JSON_BYTES)
             .await
+            .map_err(|e| format!("peer snapshot response rejected: {e}"))?;
+        serde_json::from_slice::<PeersResponse>(&body)
             .map_err(|e| format!("invalid peer snapshot JSON: {e}"))
     }
 
@@ -237,7 +347,7 @@ impl ControlPlaneClient {
         let resp = self
             .http
             .post(&url)
-            .bearer_auth(&creds.api_key)
+            .bearer_auth(creds.api_key.as_str())
             .json(&json!({ "peers": peers }))
             .send()
             .await
@@ -246,7 +356,10 @@ impl ControlPlaneClient {
         if !status.is_success() {
             return Err(format!("HTTP {}", status.as_u16()));
         }
-        let parsed = resp.json::<StatsResponse>().await.unwrap_or(StatsResponse {
+        let body = read_bounded_bytes(resp, MAX_CONTROL_JSON_BYTES)
+            .await
+            .unwrap_or_default();
+        let parsed = serde_json::from_slice::<StatsResponse>(&body).unwrap_or(StatsResponse {
             remove_peers: vec![],
         });
         Ok(parsed.remove_peers)
@@ -274,7 +387,7 @@ impl ControlPlaneClient {
         let resp = self
             .http
             .post(&url)
-            .bearer_auth(&creds.api_key)
+            .bearer_auth(creds.api_key.as_str())
             .json(&body)
             .send()
             .await
@@ -297,7 +410,7 @@ impl ControlPlaneClient {
             .http
             .post(&url)
             .timeout(Duration::from_secs(10))
-            .bearer_auth(&creds.api_key)
+            .bearer_auth(creds.api_key.as_str())
             .header("X-Elektrine-Peer", peer_ip.to_string())
             .header("Content-Type", "application/dns-message")
             .header("Accept", "application/dns-message")
@@ -321,8 +434,7 @@ impl ControlPlaneClient {
         {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
-        Some(bytes.to_vec())
+        read_bounded_bytes(resp, MAX_DNS_RESPONSE_BYTES).await.ok()
     }
 
     pub fn spawn_sse_watcher(
@@ -340,7 +452,7 @@ impl ControlPlaneClient {
                 let stream_res = tokio::time::timeout(Duration::from_secs(max_time_secs), async {
                     let mut resp = client
                         .get(&url)
-                        .bearer_auth(&creds.api_key)
+                        .bearer_auth(creds.api_key.as_str())
                         .header(reqwest::header::ACCEPT, "text/event-stream")
                         .send()
                         .await
@@ -382,5 +494,37 @@ impl ControlPlaneClient {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_global_public_ip_rejects_private_loopback_and_garbage() {
+        assert_eq!(parse_global_public_ip(" 203.0.113.10\n"), None); // TEST-NET-3 documentation
+        assert_eq!(parse_global_public_ip("198.51.100.1"), None); // documentation
+        assert_eq!(
+            parse_global_public_ip("1.1.1.1\n").as_deref(),
+            Some("1.1.1.1")
+        );
+        assert_eq!(
+            parse_global_public_ip("2606:4700:4700::1111").as_deref(),
+            Some("2606:4700:4700::1111")
+        );
+        assert_eq!(parse_global_public_ip("127.0.0.1"), None);
+        assert_eq!(parse_global_public_ip("10.0.0.1"), None);
+        assert_eq!(parse_global_public_ip("192.168.1.1"), None);
+        assert_eq!(parse_global_public_ip("169.254.169.254"), None);
+        assert_eq!(parse_global_public_ip("100.64.0.1"), None);
+        assert_eq!(parse_global_public_ip("0.0.0.0"), None);
+        assert_eq!(parse_global_public_ip("255.255.255.255"), None);
+        assert_eq!(parse_global_public_ip("::1"), None);
+        assert_eq!(parse_global_public_ip("fe80::1"), None);
+        assert_eq!(parse_global_public_ip("fd42::1"), None);
+        assert_eq!(parse_global_public_ip("2001:db8::1"), None);
+        assert_eq!(parse_global_public_ip("not-an-ip"), None);
+        assert_eq!(parse_global_public_ip(""), None);
     }
 }

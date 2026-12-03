@@ -19,6 +19,8 @@ const TCP_WORKERS: usize = 32;
 const TCP_MAX_CONNS_PER_PEER: usize = 4;
 const TCP_MAX_QUERIES_PER_CONN: usize = 64;
 const TCP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_CONN_LIFETIME: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct RelayPolicy {
@@ -73,7 +75,13 @@ impl RelayPolicy {
     }
 
     pub fn permitted_at(&self, peer: Ipv4Addr, now_sec: u64) -> bool {
-        if (u32::from(peer) & self.mask_u32) != self.net_u32 {
+        let peer_u32 = u32::from(peer);
+        if (peer_u32 & self.mask_u32) != self.net_u32 {
+            return false;
+        }
+        let host = peer_u32 & !self.mask_u32;
+        let broadcast_host = !self.mask_u32;
+        if host == 0 || host == 1 || host == broadcast_host {
             return false;
         }
         let Ok(mut guard) = self.rates.lock() else {
@@ -97,6 +105,21 @@ impl RelayPolicy {
         guard.entries.insert(peer, (now_sec, count));
         count <= MAX_QUERIES_PER_SEC
     }
+}
+
+pub fn valid_dns_query(packet: &[u8]) -> bool {
+    if !(MIN_DNS_LEN..=MAX_DNS_UDP_LEN).contains(&packet.len()) {
+        return false;
+    }
+    // QR bit (MSB of flags byte 2) must be 0 (query, not response).
+    if (packet[2] & 0x80) != 0 {
+        return false;
+    }
+    // QDCOUNT must be exactly 1 and the question section must parse cleanly.
+    if packet[4..6] != [0, 1] {
+        return false;
+    }
+    !extract_question(packet).is_empty()
 }
 
 pub fn extract_question(packet: &[u8]) -> &[u8] {
@@ -231,6 +254,9 @@ pub fn spawn_dns_relay(
             if !(MIN_DNS_LEN..=MAX_DNS_UDP_LEN).contains(&len) {
                 continue;
             }
+            if !valid_dns_query(&buf[..len]) {
+                continue;
+            }
             if !policy_u.permitted(peer_addr.ip()) {
                 continue;
             }
@@ -257,6 +283,10 @@ pub fn spawn_dns_relay(
             let Ok((stream, peer_addr)) = tcp_listener.accept().await else {
                 continue;
             };
+            if !policy.permitted(peer_addr.ip()) {
+                drop(stream);
+                continue;
+            }
             if !tcp_peers.acquire(peer_addr.ip()) {
                 drop(stream);
                 continue;
@@ -286,6 +316,63 @@ pub fn spawn_dns_relay(
     Ok(DnsRelayHandle { udp_task, tcp_task })
 }
 
+async fn read_tcp_dns_frame(
+    stream: &mut TcpStream,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>> {
+    let rem = deadline.checked_duration_since(tokio::time::Instant::now())?;
+    let mut len_buf = [0u8; 2];
+    if !matches!(
+        tokio::time::timeout(rem.min(TCP_READ_TIMEOUT), stream.read_exact(&mut len_buf)).await,
+        Ok(Ok(_))
+    ) {
+        return None;
+    }
+    let size = u16::from_be_bytes(len_buf) as usize;
+    if !(MIN_DNS_LEN..=MAX_DNS_UDP_LEN).contains(&size) {
+        return None;
+    }
+    let rem = deadline.checked_duration_since(tokio::time::Instant::now())?;
+    let mut packet = vec![0u8; size];
+    if !matches!(
+        tokio::time::timeout(rem.min(TCP_READ_TIMEOUT), stream.read_exact(&mut packet)).await,
+        Ok(Ok(_))
+    ) {
+        return None;
+    }
+    if !valid_dns_query(&packet) {
+        return None;
+    }
+    Some(packet)
+}
+
+async fn write_tcp_dns_frame(
+    stream: &mut TcpStream,
+    answer: &[u8],
+    deadline: tokio::time::Instant,
+) -> bool {
+    if answer.is_empty() || answer.len() > u16::MAX as usize {
+        return false;
+    }
+    let len_prefix = (answer.len() as u16).to_be_bytes();
+    let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+        return false;
+    };
+    if !matches!(
+        tokio::time::timeout(rem.min(TCP_WRITE_TIMEOUT), stream.write_all(&len_prefix)).await,
+        Ok(Ok(()))
+    ) {
+        return false;
+    }
+    let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(rem.min(TCP_WRITE_TIMEOUT), stream.write_all(answer)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_tcp_client(
     mut stream: TcpStream,
     peer_ip: IpAddr,
@@ -293,32 +380,16 @@ async fn handle_tcp_client(
     client: &ControlPlaneClient,
     creds: &NodeCredentials,
 ) {
+    let deadline = tokio::time::Instant::now() + TCP_CONN_LIFETIME;
     for _ in 0..TCP_MAX_QUERIES_PER_CONN {
-        let mut len_buf = [0u8; 2];
-        if tokio::time::timeout(TCP_READ_TIMEOUT, stream.read_exact(&mut len_buf))
-            .await
-            .is_err()
-        {
+        let Some(packet) = read_tcp_dns_frame(&mut stream, deadline).await else {
             return;
-        }
-        let size = u16::from_be_bytes(len_buf) as usize;
-        if !(MIN_DNS_LEN..=MAX_DNS_UDP_LEN).contains(&size) || !policy.permitted(peer_ip) {
-            return;
-        }
-        let mut packet = vec![0u8; size];
-        if tokio::time::timeout(TCP_READ_TIMEOUT, stream.read_exact(&mut packet))
-            .await
-            .is_err()
-        {
+        };
+        if !policy.permitted(peer_ip) {
             return;
         }
         let answer = forward_or_servfail(client, creds, &packet, peer_ip).await;
-        if answer.is_empty() || answer.len() > u16::MAX as usize {
-            return;
-        }
-        let len_prefix = (answer.len() as u16).to_be_bytes();
-        if stream.write_all(&len_prefix).await.is_err() || stream.write_all(&answer).await.is_err()
-        {
+        if !write_tcp_dns_frame(&mut stream, &answer, deadline).await {
             return;
         }
     }
@@ -364,21 +435,70 @@ fn bind_to_device(fd: std::os::fd::RawFd, wg_interface: &str) -> Result<(), Stri
 }
 
 #[cfg(not(target_os = "linux"))]
-fn bind_to_device(_fd: std::os::fd::RawFd, _wg_interface: &str) -> Result<(), String> {
-    Ok(())
+fn bind_to_device(_fd: std::os::fd::RawFd, wg_interface: &str) -> Result<(), String> {
+    Err(format!(
+        "SO_BINDTODEVICE({wg_interface}) is only supported on Linux; refusing to bind DNS relay without interface isolation"
+    ))
 }
 
+#[cfg(target_os = "linux")]
 fn bind_udp_device(addr: SocketAddr, wg_interface: &str) -> Result<UdpSocket, String> {
-    let std_sock = std::net::UdpSocket::bind(addr)
-        .map_err(|e| format!("failed to bind DNS UDP {addr}: {e}"))?;
-    std_sock
-        .set_nonblocking(true)
-        .map_err(|e| format!("failed to set UDP nonblocking: {e}"))?;
-    #[cfg(unix)]
-    bind_to_device(std::os::fd::AsRawFd::as_raw_fd(&std_sock), wg_interface)?;
-    #[cfg(not(unix))]
-    let _ = wg_interface;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let SocketAddr::V4(v4) = addr else {
+        return Err("DNS relay UDP socket requires IPv4 address".to_string());
+    };
+    // SAFETY: Creating an IPv4 nonblocking close-on-exec UDP socket.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "failed to create DNS UDP socket: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: raw_fd is a freshly created socket owned exclusively here.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    // Bind to WireGuard device BEFORE bind() so there is no window receiving non-tunnel packets.
+    bind_to_device(owned_fd.as_raw_fd(), wg_interface)?;
+
+    let sockaddr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: v4.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(v4.ip().octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: owned_fd is a valid AF_INET socket and sockaddr is properly initialized.
+    let rc = unsafe {
+        libc::bind(
+            owned_fd.as_raw_fd(),
+            (&raw const sockaddr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "failed to bind DNS UDP {addr}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let std_sock = std::net::UdpSocket::from(owned_fd);
     UdpSocket::from_std(std_sock).map_err(|e| format!("tokio UdpSocket conversion failed: {e}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_udp_device(_addr: SocketAddr, wg_interface: &str) -> Result<UdpSocket, String> {
+    bind_to_device(-1, wg_interface)?;
+    unreachable!()
 }
 
 fn bind_tcp_device(addr: SocketAddr, wg_interface: &str) -> Result<TcpListener, String> {
@@ -389,7 +509,9 @@ fn bind_tcp_device(addr: SocketAddr, wg_interface: &str) -> Result<TcpListener, 
     #[cfg(unix)]
     bind_to_device(std::os::fd::AsRawFd::as_raw_fd(&sock), wg_interface)?;
     #[cfg(not(unix))]
-    let _ = wg_interface;
+    return Err(format!(
+        "SO_BINDTODEVICE({wg_interface}) is only supported on Linux"
+    ));
     sock.bind(addr)
         .map_err(|e| format!("failed to bind DNS TCP {addr}: {e}"))?;
     sock.listen(64)
@@ -405,12 +527,82 @@ mod tests {
         let (policy, gw) = RelayPolicy::from_ipv4_cidr("10.8.0.0/24").unwrap();
         assert_eq!(gw, Ipv4Addr::new(10, 8, 0, 1));
         assert!(!policy.permitted(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        // Network (.0), gateway (.1), and broadcast (.255) are excluded.
+        assert!(!policy.permitted_at(Ipv4Addr::new(10, 8, 0, 0), 100));
+        assert!(!policy.permitted_at(Ipv4Addr::new(10, 8, 0, 1), 100));
+        assert!(!policy.permitted_at(Ipv4Addr::new(10, 8, 0, 255), 100));
         assert!(policy.permitted_at(Ipv4Addr::new(10, 8, 0, 2), 100));
         for _ in 0..(MAX_QUERIES_PER_SEC - 1) {
             assert!(policy.permitted_at(Ipv4Addr::new(10, 8, 0, 2), 100));
         }
         assert!(!policy.permitted_at(Ipv4Addr::new(10, 8, 0, 2), 100));
         assert!(policy.permitted_at(Ipv4Addr::new(10, 8, 0, 2), 101));
+    }
+
+    #[test]
+    fn valid_dns_query_enforces_qr_zero_and_single_question() {
+        let question = b"\x07example\x03com\x00\x00\x01\x00\x01";
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(question);
+        assert!(valid_dns_query(&query));
+
+        // QR == 1 (response) must be rejected.
+        let mut resp = query.clone();
+        resp[2] |= 0x80;
+        assert!(!valid_dns_query(&resp));
+
+        // QDCOUNT == 0 or QDCOUNT == 2 must be rejected.
+        let mut qd0 = query.clone();
+        qd0[5] = 0;
+        assert!(!valid_dns_query(&qd0));
+        let mut qd2 = query.clone();
+        qd2[5] = 2;
+        assert!(!valid_dns_query(&qd2));
+
+        // Header-only with QDCOUNT == 1 but missing question section is rejected.
+        assert!(!valid_dns_query(&query[..12]));
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_frame_reader_rejects_unexpected_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_task = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            // Advertise 4096-byte DNS packet and close immediately (HIGH-19 reproducer).
+            s.write_all(&[0x10, 0x00]).await.unwrap();
+            drop(s);
+        });
+
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let frame = read_tcp_dns_frame(&mut server_stream, deadline).await;
+        assert!(frame.is_none(), "truncated TCP frame must return None");
+        client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_frame_writer_respects_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_task = tokio::spawn(async move {
+            let _s = TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let expired = tokio::time::Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(tokio::time::Instant::now);
+        assert!(!write_tcp_dns_frame(&mut server_stream, &[0u8; 32], expired).await);
+        client_task.await.unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn bind_to_device_fails_closed_on_non_linux() {
+        assert!(bind_to_device(-1, "wg0").is_err());
     }
 
     #[test]

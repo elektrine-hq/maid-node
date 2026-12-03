@@ -1,4 +1,4 @@
-use std::fs;
+use std::fmt;
 use std::path::Path;
 
 use data_encoding::BASE64;
@@ -6,7 +6,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
 
-use crate::config::write_secret_file;
+use crate::config::{read_secret_file_opt, write_secret_file};
 
 #[derive(Clone)]
 pub struct NodeKeys {
@@ -16,6 +16,17 @@ pub struct NodeKeys {
     attest_public_b64: String,
 }
 
+impl fmt::Debug for NodeKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeKeys")
+            .field("wg_private_b64", &"[REDACTED]")
+            .field("wg_public_b64", &self.wg_public_b64)
+            .field("attest_seed", &"[REDACTED]")
+            .field("attest_public_b64", &self.attest_public_b64)
+            .finish()
+    }
+}
+
 impl NodeKeys {
     pub fn ephemeral_in_memory() -> Result<Self, String> {
         let mut wg_raw = Zeroizing::new([0u8; 32]);
@@ -23,21 +34,23 @@ impl NodeKeys {
             .map_err(|_| "OS CSPRNG unavailable for WireGuard key generation".to_string())?;
         let secret = X25519Secret::from(*wg_raw);
         let pub_key = X25519PublicKey::from(&secret);
-        let wg_private_b64 = Zeroizing::new(BASE64.encode(&secret.to_bytes()));
+        let secret_bytes = Zeroizing::new(secret.to_bytes());
+        let wg_private_b64 = Zeroizing::new(BASE64.encode(&*secret_bytes));
         let wg_public_b64 = BASE64.encode(pub_key.as_bytes());
         Self::with_wg_keypair(wg_private_b64, wg_public_b64)
     }
 
     pub fn load_or_generate_persistent(private_key_path: &Path) -> Result<Self, String> {
-        let wg_private_b64 = if let Ok(raw) = fs::read_to_string(private_key_path) {
-            let trimmed = Zeroizing::new(raw.trim().to_string());
-            if trimmed.is_empty() {
-                generate_and_save_wg_key(private_key_path)?
-            } else {
-                trimmed
+        let wg_private_b64 = match read_secret_file_opt(private_key_path)? {
+            Some(raw) => {
+                let trimmed = Zeroizing::new(raw.trim().to_string());
+                if trimmed.is_empty() {
+                    generate_and_save_wg_key(private_key_path)?
+                } else {
+                    trimmed
+                }
             }
-        } else {
-            generate_and_save_wg_key(private_key_path)?
+            None => generate_and_save_wg_key(private_key_path)?,
         };
 
         let decoded = Zeroizing::new(
@@ -45,11 +58,13 @@ impl NodeKeys {
                 .decode(wg_private_b64.as_bytes())
                 .map_err(|_| "invalid stored WireGuard private key base64".to_string())?,
         );
-        let arr: [u8; 32] = decoded
-            .as_slice()
-            .try_into()
-            .map_err(|_| "stored WireGuard private key must be 32 bytes".to_string())?;
-        let secret = X25519Secret::from(arr);
+        let arr: Zeroizing<[u8; 32]> = Zeroizing::new(
+            decoded
+                .as_slice()
+                .try_into()
+                .map_err(|_| "stored WireGuard private key must be 32 bytes".to_string())?,
+        );
+        let secret = X25519Secret::from(*arr);
         let wg_public_b64 = BASE64.encode(X25519PublicKey::from(&secret).as_bytes());
         Self::with_wg_keypair(wg_private_b64, wg_public_b64)
     }
@@ -99,7 +114,8 @@ fn generate_and_save_wg_key(private_key_path: &Path) -> Result<Zeroizing<String>
     getrandom::fill(&mut *wg_raw)
         .map_err(|_| "OS CSPRNG unavailable for WireGuard key generation".to_string())?;
     let secret = X25519Secret::from(*wg_raw);
-    let wg_private_b64 = Zeroizing::new(BASE64.encode(&secret.to_bytes()));
+    let secret_bytes = Zeroizing::new(secret.to_bytes());
+    let wg_private_b64 = Zeroizing::new(BASE64.encode(&*secret_bytes));
     let mut line = Zeroizing::new(Vec::with_capacity(wg_private_b64.len() + 1));
     line.extend_from_slice(wg_private_b64.as_bytes());
     line.push(b'\n');
@@ -124,5 +140,24 @@ mod tests {
         let sig_raw = BASE64.decode(sig_b64.as_bytes()).unwrap();
         let sig = Signature::from_bytes(&sig_raw.try_into().unwrap());
         assert!(vk.verify(b"hello-maid", &sig).is_ok());
+
+        let dbg = format!("{keys:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(keys.wg_private_b64.as_str()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_or_generate_persistent_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!("maid-key-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.key");
+        let link = dir.join("wg-private.key");
+        std::fs::write(&target, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = NodeKeys::load_or_generate_persistent(&link).unwrap_err();
+        assert!(err.contains("symlink"), "got {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

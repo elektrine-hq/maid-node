@@ -1,14 +1,20 @@
 use std::env;
+use std::fmt;
 use std::fs;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-#[derive(Debug, Clone)]
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
 pub struct Config {
     pub control_plane_url: String,
-    pub fleet_registration_key: String,
+    pub fleet_registration_key: Zeroizing<String>,
     pub node_name: String,
     pub node_location: String,
     pub node_country_code: Option<String>,
@@ -36,10 +42,81 @@ pub struct Config {
     pub env_file: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("control_plane_url", &self.control_plane_url)
+            .field(
+                "fleet_registration_key",
+                &if self.fleet_registration_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("node_name", &self.node_name)
+            .field("node_location", &self.node_location)
+            .field("node_country_code", &self.node_country_code)
+            .field("node_city", &self.node_city)
+            .field("public_ip", &self.public_ip)
+            .field("endpoint_host", &self.endpoint_host)
+            .field("endpoint_port", &self.endpoint_port)
+            .field("wg_interface", &self.wg_interface)
+            .field("listen_port", &self.listen_port)
+            .field("egress_interface", &self.egress_interface)
+            .field("egress_interface6", &self.egress_interface6)
+            .field("manage_interface", &self.manage_interface)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("enable_sse_push", &self.enable_sse_push)
+            .field("sse_stream_max_time_secs", &self.sse_stream_max_time_secs)
+            .field("active_window_secs", &self.active_window_secs)
+            .field("ram_only", &self.ram_only)
+            .field("attest_interval_secs", &self.attest_interval_secs)
+            .field("credentials_file", &self.credentials_file)
+            .field("state_dir", &self.state_dir)
+            .field("wg_ipv6_supernet", &self.wg_ipv6_supernet)
+            .field("pq_psk_port", &self.pq_psk_port)
+            .field("max_users", &self.max_users)
+            .field("dns_filtering_relay", &self.dns_filtering_relay)
+            .field("env_file", &self.env_file)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct NodeCredentials {
     pub server_id: u64,
-    pub api_key: String,
+    pub api_key: Zeroizing<String>,
+}
+
+impl fmt::Debug for NodeCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeCredentials")
+            .field("server_id", &self.server_id)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
+}
+
+pub fn validate_interface_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 15
+        || name.starts_with('-')
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("invalid network interface name: {name:?}"));
+    }
+    Ok(())
 }
 
 impl Config {
@@ -64,10 +141,22 @@ impl Config {
         let endpoint_port = env_u16("ENDPOINT_PORT", 51820)?;
         let listen_port = env_u16("LISTEN_PORT", endpoint_port)?;
         let node_name = env_trimmed("NODE_NAME").unwrap_or_else(read_hostname);
+        let wg_interface = env_trimmed("WG_INTERFACE").unwrap_or_else(|| "wg0".to_string());
+        validate_interface_name(&wg_interface)?;
+        let egress_interface = env_trimmed("EGRESS_INTERFACE");
+        if let Some(ref iface) = egress_interface {
+            validate_interface_name(iface)?;
+        }
+        let egress_interface6 = env_trimmed("EGRESS_INTERFACE6");
+        if let Some(ref iface) = egress_interface6 {
+            validate_interface_name(iface)?;
+        }
 
         Ok(Self {
             control_plane_url,
-            fleet_registration_key: env_trimmed("MAID_FLEET_REGISTRATION_KEY").unwrap_or_default(),
+            fleet_registration_key: Zeroizing::new(
+                env_trimmed("MAID_FLEET_REGISTRATION_KEY").unwrap_or_default(),
+            ),
             node_name,
             node_location: env_trimmed("NODE_LOCATION").unwrap_or_else(|| "unknown".to_string()),
             node_country_code: env_trimmed("NODE_COUNTRY_CODE"),
@@ -75,10 +164,10 @@ impl Config {
             public_ip: env_trimmed("PUBLIC_IP"),
             endpoint_host: env_trimmed("ENDPOINT_HOST"),
             endpoint_port,
-            wg_interface: env_trimmed("WG_INTERFACE").unwrap_or_else(|| "wg0".to_string()),
+            wg_interface,
             listen_port,
-            egress_interface: env_trimmed("EGRESS_INTERFACE"),
-            egress_interface6: env_trimmed("EGRESS_INTERFACE6"),
+            egress_interface,
+            egress_interface6,
             manage_interface: env_bool("MANAGE_INTERFACE", true),
             poll_interval_secs: env_u64("POLL_INTERVAL", 15)?.max(1),
             enable_sse_push: env_bool("ENABLE_SSE_PUSH", true),
@@ -133,20 +222,18 @@ impl Config {
             return Err("invalid SERVER_ID (must be > 0)".to_string());
         }
         let path = self.state_file();
-        let content = format!("SERVER_ID={}\nAPI_KEY={}\n", creds.server_id, creds.api_key);
+        let content = Zeroizing::new(format!(
+            "SERVER_ID={}\nAPI_KEY={}\n",
+            creds.server_id,
+            creds.api_key.as_str()
+        ));
         write_secret_file(&path, content.as_bytes())
     }
 
     pub fn scrub_fleet_registration_key(&mut self) {
-        self.fleet_registration_key.clear();
+        self.fleet_registration_key.zeroize();
         let env_path = &self.env_file;
-        let Ok(meta) = fs::symlink_metadata(env_path) else {
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return;
-        }
-        let Ok(contents) = fs::read_to_string(env_path) else {
+        let Ok(contents) = read_secret_file(env_path) else {
             return;
         };
         let mut had_key = false;
@@ -168,52 +255,95 @@ impl Config {
         if !had_key {
             return;
         }
-        let Some(parent) = env_path.parent() else {
-            return;
-        };
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            env_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("elektrine-maid-agent.env"),
-            uuid::Uuid::new_v4()
-        );
-        let tmp_path = parent.join(tmp_name);
-        let mut new_contents = filtered.join("\n");
+        let mut new_contents = Zeroizing::new(filtered.join("\n"));
         if !new_contents.is_empty() {
             new_contents.push('\n');
         }
-        if write_secret_file_inner(&tmp_path, new_contents.as_bytes(), false).is_ok() {
-            if fs::rename(&tmp_path, env_path).is_err() {
-                let _ = fs::remove_file(&tmp_path);
-            } else {
-                eprintln!(
-                    "INFO: scrubbed MAID_FLEET_REGISTRATION_KEY from {}",
-                    env_path.display()
-                );
-            }
+        if write_secret_file_inner(env_path, new_contents.as_bytes(), false).is_ok() {
+            eprintln!(
+                "INFO: scrubbed MAID_FLEET_REGISTRATION_KEY from {}",
+                env_path.display()
+            );
         }
     }
 }
 
-pub fn read_credentials_file(path: &Path) -> Result<NodeCredentials, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
+pub fn read_secret_file_opt(path: &Path) -> Result<Option<Zeroizing<String>>, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!(
+                "refusing to read symlinked secret file: {}",
+                path.display()
+            ));
+        }
+        Err(e) => return Err(format!("failed to open {}: {e}", path.display())),
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to fstat {}: {e}", path.display()))?;
+    if !meta.is_file() {
         return Err(format!(
-            "refusing to read symlinked state file: {}",
+            "refusing to read non-regular secret file: {}",
             path.display()
         ));
     }
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "refusing to read secret file {} not owned by current euid ({} != {})",
+                path.display(),
+                meta.uid(),
+                euid
+            ));
+        }
+    }
+    if meta.len() > MAX_SECRET_FILE_BYTES as u64 {
+        return Err(format!(
+            "secret file {} exceeds maximum size ({MAX_SECRET_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
+
+    let mut raw = Zeroizing::new(Vec::new());
+    let mut limited = (&mut file).take((MAX_SECRET_FILE_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if raw.len() > MAX_SECRET_FILE_BYTES {
+        return Err(format!(
+            "secret file {} exceeds maximum size ({MAX_SECRET_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|_| format!("secret file {} is not valid UTF-8", path.display()))?;
+    Ok(Some(Zeroizing::new(text)))
+}
+
+pub fn read_secret_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    read_secret_file_opt(path)?.ok_or_else(|| format!("secret file not found: {}", path.display()))
+}
+
+pub fn read_credentials_file(path: &Path) -> Result<NodeCredentials, String> {
+    let content = read_secret_file(path)?;
     parse_credentials_str(&content)
 }
 
 pub fn parse_credentials_str(content: &str) -> Result<NodeCredentials, String> {
     let mut server_id: Option<u64> = None;
-    let mut api_key: Option<String> = None;
+    let mut api_key: Option<Zeroizing<String>> = None;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -236,7 +366,7 @@ pub fn parse_credentials_str(content: &str) -> Result<NodeCredentials, String> {
                     let val = v.trim();
                     if !val.is_empty() {
                         validate_api_key(val)?;
-                        api_key = Some(val.to_string());
+                        api_key = Some(Zeroizing::new(val.to_string()));
                     }
                 }
                 _ => {}
@@ -265,32 +395,81 @@ pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 fn write_secret_file_inner(path: &Path, data: &[u8], lock_parent: bool) -> Result<(), String> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        if lock_parent {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    #[cfg(unix)]
+    if lock_parent {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to chmod 0700 {}: {e}", parent.display()))?;
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlinked secret file: {}",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "refusing to overwrite non-regular secret file: {}",
+                path.display()
+            ));
         }
     }
 
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp_path = parent.join(format!(".{base_name}.tmp.{}", uuid::Uuid::new_v4()));
+
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    file.write_all(data)
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+
+    let mut file = opts.open(&tmp_path).map_err(|e| {
+        format!(
+            "failed to create temp secret file {}: {e}",
+            tmp_path.display()
+        )
+    })?;
+
+    let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to fchmod 0600 {}: {e}", tmp_path.display()))?;
+        file.write_all(data)
+            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
     Ok(())
 }
 
 fn file_non_empty(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.len() > 0)
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || m.len() > 0)
 }
 
 fn env_trimmed(key: &str) -> Option<String> {
@@ -347,7 +526,7 @@ mod tests {
             parse_credentials_str(valid).unwrap(),
             NodeCredentials {
                 server_id: 42,
-                api_key: "abc.123_~+/-".to_string(),
+                api_key: Zeroizing::new("abc.123_~+/-".to_string()),
             }
         );
 
@@ -355,6 +534,30 @@ mod tests {
         assert!(parse_credentials_str("SERVER_ID=0\nAPI_KEY=ok\n").is_err());
         assert!(parse_credentials_str("SERVER_ID=1\nAPI_KEY=bad space\n").is_err());
         assert!(parse_credentials_str("SERVER_ID=1\n").is_err());
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let creds = NodeCredentials {
+            server_id: 9,
+            api_key: Zeroizing::new("super-secret-api-key".to_string()),
+        };
+        let dbg = format!("{creds:?}");
+        assert!(!dbg.contains("super-secret-api-key"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn validates_interface_names_strictly() {
+        assert!(validate_interface_name("wg0").is_ok());
+        assert!(validate_interface_name("enp1s0.100").is_ok());
+        assert!(validate_interface_name("eth_0-1").is_ok());
+        assert!(validate_interface_name("").is_err());
+        assert!(validate_interface_name("-wg0").is_err());
+        assert!(validate_interface_name("abcdefghijklmnop").is_err()); // 16 chars
+        assert!(validate_interface_name("wg0;rm").is_err());
+        assert!(validate_interface_name("..").is_err());
+        assert!(validate_interface_name(".").is_err());
     }
 
     #[test]
@@ -369,6 +572,28 @@ mod tests {
 
         let err = read_credentials_file(&link).unwrap_err();
         assert!(err.contains("symlink"), "got {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_secret_file_refuses_symlink_and_enforces_0600() {
+        let dir = env::temp_dir().join(format!("maid-write-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let secret_path = dir.join("secret.key");
+        write_secret_file(&secret_path, b"top-secret\n").unwrap();
+        let mode = fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let target = dir.join("victim");
+        let link = dir.join("link.key");
+        fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = write_secret_file(&link, b"overwritten").unwrap_err();
+        assert!(err.contains("symlink"), "got {err}");
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -390,7 +615,7 @@ mod tests {
 
         let mut cfg = Config {
             control_plane_url: "https://example.com".to_string(),
-            fleet_registration_key: "secret".to_string(),
+            fleet_registration_key: Zeroizing::new("secret".to_string()),
             node_name: "test".to_string(),
             node_location: "test".to_string(),
             node_country_code: None,
@@ -417,6 +642,10 @@ mod tests {
             dns_filtering_relay: false,
             env_file: env_file.clone(),
         };
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret"));
+        assert!(dbg.contains("[REDACTED]"));
 
         cfg.scrub_fleet_registration_key();
 

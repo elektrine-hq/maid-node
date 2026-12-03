@@ -10,11 +10,19 @@ use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::hardening::{
-    check_readonly_root, check_volatile_journal, path_on_tmpfs, read_swap_bytes,
+    RamHardeningReport, check_readonly_root, check_volatile_journal, path_on_tmpfs, read_swap_bytes,
 };
 use crate::keys::NodeKeys;
 
 pub const ATTESTATION_VERSION: &str = "maid-ram-attest-v1";
+pub const SEV_SNP_REPORT_DATA_VERSION: u8 = 2;
+
+#[derive(Clone, PartialEq, Eq)]
+struct SevSnpReportBinding {
+    wg_public_b64: String,
+    attest_public_b64: String,
+    agent_sha256: String,
+}
 
 #[derive(Clone)]
 pub struct AttestationIdentity {
@@ -23,7 +31,9 @@ pub struct AttestationIdentity {
     agent_sha256: String,
     kernel_release: String,
     ram_only: bool,
-    cached_sev_snp_report: Option<String>,
+    mlockall_active: bool,
+    rlimit_core_zero: bool,
+    cached_sev_snp_report: Option<(SevSnpReportBinding, String)>,
 }
 
 pub struct LiveMeasurements {
@@ -32,30 +42,72 @@ pub struct LiveMeasurements {
     pub state_on_tmpfs: bool,
     pub volatile_journal: bool,
     pub readonly_root: bool,
+    pub mlockall_active: bool,
+    pub rlimit_core_zero: bool,
     pub sev_snp_report: Option<String>,
 }
 
 impl AttestationIdentity {
-    pub fn capture(ram_only: bool, wg_public_b64: &str) -> Self {
-        Self {
+    pub fn capture(
+        ram_only: bool,
+        hardening: &RamHardeningReport,
+        keys: &NodeKeys,
+    ) -> Result<Self, String> {
+        let agent_sha256 = compute_self_binary_sha256()?;
+        let binding = SevSnpReportBinding {
+            wg_public_b64: keys.wg_public_b64().to_string(),
+            attest_public_b64: keys.attest_public_b64().to_string(),
+            agent_sha256: agent_sha256.clone(),
+        };
+        let cached_sev_snp_report = capture_sev_snp_report(
+            &binding.wg_public_b64,
+            &binding.attest_public_b64,
+            &binding.agent_sha256,
+        )
+        .map(|report| (binding, report));
+
+        Ok(Self {
             booted_at: format_utc_iso8601(SystemTime::now()),
             boot_id: read_boot_id(),
-            agent_sha256: compute_self_binary_sha256(),
+            agent_sha256,
             kernel_release: read_kernel_release(),
             ram_only,
-            cached_sev_snp_report: capture_sev_snp_report(wg_public_b64),
+            mlockall_active: hardening.mlockall_active,
+            rlimit_core_zero: hardening.rlimit_core_zero,
+            cached_sev_snp_report,
+        })
+    }
+
+    fn cached_report_for(&self, keys: &NodeKeys) -> Option<String> {
+        let (cached_binding, report) = self.cached_sev_snp_report.as_ref()?;
+        let current = SevSnpReportBinding {
+            wg_public_b64: keys.wg_public_b64().to_string(),
+            attest_public_b64: keys.attest_public_b64().to_string(),
+            agent_sha256: self.agent_sha256.clone(),
+        };
+        if cached_binding == &current {
+            Some(report.clone())
+        } else {
+            None
         }
     }
 
     pub fn build_signed_payload(&self, keys: &NodeKeys, state_dir: &Path) -> JsonValue {
+        let sev_snp_report = read_sev_snp_report(
+            keys.wg_public_b64(),
+            keys.attest_public_b64(),
+            &self.agent_sha256,
+        )
+        .or_else(|| self.cached_report_for(keys));
         let live = LiveMeasurements {
             attested_at: format_utc_iso8601(SystemTime::now()),
             swap_bytes: read_swap_bytes(),
             state_on_tmpfs: path_on_tmpfs(state_dir),
             volatile_journal: check_volatile_journal(),
             readonly_root: check_readonly_root(),
-            sev_snp_report: read_sev_snp_report(keys.wg_public_b64())
-                .or_else(|| self.cached_sev_snp_report.clone()),
+            mlockall_active: self.mlockall_active,
+            rlimit_core_zero: self.rlimit_core_zero,
+            sev_snp_report,
         };
         self.sign_measurements(keys, live)
     }
@@ -68,11 +120,23 @@ impl AttestationIdentity {
         fields.insert("booted_at".to_string(), self.booted_at.clone());
         fields.insert("ephemeral_wg_key".to_string(), self.ram_only.to_string());
         fields.insert("kernel_release".to_string(), self.kernel_release.clone());
+        fields.insert(
+            "mlockall_active".to_string(),
+            live.mlockall_active.to_string(),
+        );
         fields.insert("ram_only".to_string(), self.ram_only.to_string());
         fields.insert("readonly_root".to_string(), live.readonly_root.to_string());
+        fields.insert(
+            "rlimit_core_zero".to_string(),
+            live.rlimit_core_zero.to_string(),
+        );
         if let Some(ref report) = live.sev_snp_report {
             fields.insert("sev_snp_report".to_string(), report.clone());
         }
+        fields.insert(
+            "sev_snp_report_data_version".to_string(),
+            SEV_SNP_REPORT_DATA_VERSION.to_string(),
+        );
         fields.insert(
             "state_on_tmpfs".to_string(),
             live.state_on_tmpfs.to_string(),
@@ -98,8 +162,11 @@ impl AttestationIdentity {
             "booted_at": self.booted_at,
             "ephemeral_wg_key": self.ram_only,
             "kernel_release": self.kernel_release,
+            "mlockall_active": live.mlockall_active,
             "ram_only": self.ram_only,
             "readonly_root": live.readonly_root,
+            "rlimit_core_zero": live.rlimit_core_zero,
+            "sev_snp_report_data_version": SEV_SNP_REPORT_DATA_VERSION,
             "state_on_tmpfs": live.state_on_tmpfs,
             "swap_bytes": live.swap_bytes,
             "volatile_journal": live.volatile_journal,
@@ -151,15 +218,15 @@ fn read_kernel_release() -> String {
     format!("{}-{}", env::consts::OS, env::consts::ARCH)
 }
 
-fn compute_self_binary_sha256() -> String {
-    let path = if Path::new("/proc/self/exe").exists() {
+fn compute_self_binary_sha256() -> Result<String, String> {
+    let path = if cfg!(target_os = "linux") || Path::new("/proc/self/exe").exists() {
         Path::new("/proc/self/exe").to_path_buf()
-    } else if let Ok(p) = env::current_exe() {
-        p
     } else {
-        return "0".repeat(64);
+        env::current_exe()
+            .map_err(|e| format!("failed to resolve running binary path for attestation: {e}"))?
     };
-    hash_file_sha256(&path).unwrap_or_else(|_| "0".repeat(64))
+    hash_file_sha256(&path)
+        .map_err(|e| format!("failed to hash running binary {}: {e}", path.display()))
 }
 
 fn hash_file_sha256(path: &Path) -> std::io::Result<String> {
@@ -202,10 +269,18 @@ struct SnpReportResp {
     data: [u8; 4000],
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn sev_snp_report_user_data(wg_public_b64: &str) -> [u8; 64] {
+pub fn sev_snp_report_user_data(
+    wg_public_b64: &str,
+    attest_public_b64: &str,
+    agent_sha256: &str,
+) -> [u8; 64] {
     let mut hasher = Sha512::new();
+    hasher.update(b"maid-sev-snp-v2\0");
     hasher.update(wg_public_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(attest_public_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(agent_sha256.as_bytes());
     let digest = hasher.finalize();
     let mut out = [0u8; 64];
     out.copy_from_slice(&digest);
@@ -226,7 +301,11 @@ fn encode_sev_guest_response(resp_data: &[u8]) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_sev_snp_report(wg_public_b64: &str) -> Option<String> {
+fn read_sev_snp_report(
+    wg_public_b64: &str,
+    attest_public_b64: &str,
+    agent_sha256: &str,
+) -> Option<String> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
 
@@ -238,7 +317,7 @@ fn read_sev_snp_report(wg_public_b64: &str) -> Option<String> {
         .ok()?;
 
     let mut req = SnpReportReq {
-        user_data: sev_snp_report_user_data(wg_public_b64),
+        user_data: sev_snp_report_user_data(wg_public_b64, attest_public_b64, agent_sha256),
         vmpl: 0,
         rsvd: [0u8; 28],
     };
@@ -266,12 +345,20 @@ fn read_sev_snp_report(wg_public_b64: &str) -> Option<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_sev_snp_report(_wg_public_b64: &str) -> Option<String> {
+fn read_sev_snp_report(
+    _wg_public_b64: &str,
+    _attest_public_b64: &str,
+    _agent_sha256: &str,
+) -> Option<String> {
     None
 }
 
-fn capture_sev_snp_report(wg_public_b64: &str) -> Option<String> {
-    read_sev_snp_report(wg_public_b64)
+fn capture_sev_snp_report(
+    wg_public_b64: &str,
+    attest_public_b64: &str,
+    agent_sha256: &str,
+) -> Option<String> {
+    read_sev_snp_report(wg_public_b64, attest_public_b64, agent_sha256)
 }
 
 pub fn format_utc_iso8601(ts: SystemTime) -> String {
@@ -309,12 +396,17 @@ mod tests {
 
     #[test]
     fn signed_payload_verifies_and_uses_unique_boot_id() {
+        let hardening = RamHardeningReport {
+            rlimit_core_zero: true,
+            mlockall_active: true,
+        };
         let keys1 = NodeKeys::ephemeral_in_memory().unwrap();
         let keys2 = NodeKeys::ephemeral_in_memory().unwrap();
-        let id1 = AttestationIdentity::capture(true, keys1.wg_public_b64());
-        let id2 = AttestationIdentity::capture(true, keys2.wg_public_b64());
+        let id1 = AttestationIdentity::capture(true, &hardening, &keys1).unwrap();
+        let id2 = AttestationIdentity::capture(true, &hardening, &keys2).unwrap();
         assert_ne!(id1.boot_id, id2.boot_id);
         assert!(id1.boot_id.len() <= 128);
+        assert_ne!(id1.agent_sha256, "0".repeat(64));
 
         let p = id1.sign_measurements(
             &keys1,
@@ -324,10 +416,15 @@ mod tests {
                 state_on_tmpfs: true,
                 volatile_journal: true,
                 readonly_root: true,
+                mlockall_active: true,
+                rlimit_core_zero: true,
                 sev_snp_report: None,
             },
         );
         assert_eq!(p["version"], ATTESTATION_VERSION);
+        assert_eq!(p["sev_snp_report_data_version"], 2);
+        assert_eq!(p["mlockall_active"], true);
+        assert_eq!(p["rlimit_core_zero"], true);
 
         let pub_bytes = BASE64
             .decode(p["attestation_pubkey"].as_str().unwrap().as_bytes())
@@ -357,11 +454,64 @@ mod tests {
     }
 
     #[test]
+    fn sev_snp_v2_report_data_binds_wg_attest_and_agent_hash() {
+        let wg = "wg-pubkey";
+        let att = "attest-pubkey";
+        let sha = "a".repeat(64);
+        let actual = sev_snp_report_user_data(wg, att, &sha);
+
+        let mut expected_hasher = Sha512::new();
+        expected_hasher.update(format!("maid-sev-snp-v2\0{wg}\0{att}\0{sha}").as_bytes());
+        let expected: [u8; 64] = expected_hasher.finalize().into();
+        assert_eq!(actual, expected);
+
+        assert_ne!(actual, sev_snp_report_user_data("other-wg", att, &sha));
+        assert_ne!(actual, sev_snp_report_user_data(wg, "other-att", &sha));
+        assert_ne!(actual, sev_snp_report_user_data(wg, att, &"b".repeat(64)));
+    }
+
+    #[test]
+    fn cached_sev_snp_report_is_not_reused_when_binding_changes() {
+        let hardening = RamHardeningReport {
+            rlimit_core_zero: true,
+            mlockall_active: true,
+        };
+        let keys1 = NodeKeys::ephemeral_in_memory().unwrap();
+        let keys2 = NodeKeys::ephemeral_in_memory().unwrap();
+        let mut id = AttestationIdentity::capture(true, &hardening, &keys1).unwrap();
+        id.cached_sev_snp_report = Some((
+            SevSnpReportBinding {
+                wg_public_b64: keys1.wg_public_b64().to_string(),
+                attest_public_b64: keys1.attest_public_b64().to_string(),
+                agent_sha256: id.agent_sha256.clone(),
+            },
+            "fake-report-b64".to_string(),
+        ));
+
+        assert_eq!(
+            id.cached_report_for(&keys1).as_deref(),
+            Some("fake-report-b64")
+        );
+        assert_eq!(id.cached_report_for(&keys2), None);
+
+        id.agent_sha256 = "f".repeat(64);
+        assert_eq!(id.cached_report_for(&keys1), None);
+    }
+
+    #[test]
+    fn hash_file_sha256_fails_closed_on_missing_file() {
+        assert!(hash_file_sha256(Path::new("/nonexistent/maid-node-binary")).is_err());
+    }
+
+    #[test]
     fn sev_guest_uapi_structs_match_kernel_abi() {
         assert_eq!(std::mem::size_of::<SnpGuestRequestIoctl>(), 32);
         assert_eq!(std::mem::size_of::<SnpReportReq>(), 96);
         assert_eq!(std::mem::size_of::<SnpReportResp>(), 4000);
-        assert_ne!(sev_snp_report_user_data("wg-pubkey"), [0u8; 64]);
+        assert_ne!(
+            sev_snp_report_user_data("wg-pubkey", "att-pubkey", &"0".repeat(64)),
+            [0u8; 64]
+        );
 
         let mut buf = vec![0u8; SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES];
         buf[0..4].copy_from_slice(&0u32.to_le_bytes());
