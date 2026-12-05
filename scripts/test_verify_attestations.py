@@ -955,6 +955,99 @@ class VerifyAttestationsTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_mta_v2_report_data_and_committed_launch_tcb_floors(self) -> None:
+        pub = base64.b64encode(b"\x11" * 32).decode("ascii")
+        seal_sha = "a" * 64
+        in_manifest = {
+            "hostname": "mx.elektrine.com",
+            "role": "primary",
+            "boot_id": "boot-in-1",
+            "sev_snp_report_data_version": "v2",
+        }
+        in_rd, in_ver = va.compute_expected_report_data("mta_relay", pub, manifest=in_manifest)
+        self.assertEqual(in_ver, "v2")
+        self.assertEqual(
+            in_rd,
+            hashlib.sha512(
+                b"mta-inbound-sev-snp-v2\x00"
+                + pub.encode()
+                + b"\x00mx.elektrine.com\x00primary\x00boot-in-1"
+            ).digest(),
+        )
+
+        out_manifest = {
+            "hostname": "mx.elektrine.com",
+            "role": "primary",
+            "boot_id": "boot-out-1",
+            "seal_key_sha256": seal_sha,
+            "sev_snp_report_data_version": "v2",
+        }
+        out_rd, out_ver = va.compute_expected_report_data(
+            "mta_outbound_relay", pub, manifest=out_manifest
+        )
+        self.assertEqual(out_ver, "v2")
+        self.assertEqual(
+            out_rd,
+            hashlib.sha512(
+                b"mta-outbound-sev-snp-v2\x00"
+                + pub.encode()
+                + b"\x00mx.elektrine.com\x00primary\x00boot-out-1\x00"
+                + seal_sha.encode()
+            ).digest(),
+        )
+
+        # Normalized string "v2" in manifest matches integer 2 in entry.
+        self.assertEqual(va._normalize_rd_version("v2"), 2)
+        self.assertEqual(va._normalize_rd_version(2), 2)
+
+        # Committed / launch TCB below floor is rejected even when reported_tcb passes.
+        measurement = b"\x55" * 48
+        chip_id = b"\x66" * 64
+        raw = bytearray(va.SEV_REPORT_BYTES)
+        struct.pack_into("<I", raw, 0, 2)
+        struct.pack_into("<Q", raw, 8, 0x30000)
+        struct.pack_into("<I", raw, 0x30, 0)
+        struct.pack_into("<I", raw, 0x34, va.SIG_ALGO_ECDSA_P384_SHA384)
+        struct.pack_into("<I", raw, 0x48, 0)
+        raw[0x50:0x90] = in_rd
+        raw[0x90:0xC0] = measurement
+        raw[0x180] = 4
+        raw[0x181] = 0
+        raw[0x186] = 29
+        raw[0x187] = 222
+        raw[0x1A0:0x1E0] = chip_id
+
+        # Safe report passes when skip_kds=True
+        ok_status = va.verify_sev_snp_report(
+            base64.b64encode(bytes(raw)).decode("ascii"),
+            pub,
+            measurement.hex(),
+            "Milan",
+            True,
+            {},
+            kind="mta_relay",
+            manifest=in_manifest,
+        )
+        self.assertIn("rd=v2", ok_status)
+
+        # Set committed_tcb (0x1E0..0x1E8) to vulnerable Milan ucode=209
+        raw[0x1E0] = 4
+        raw[0x1E1] = 0
+        raw[0x1E6] = 24
+        raw[0x1E7] = 209
+        bad_committed = base64.b64encode(bytes(raw)).decode("ascii")
+        with self.assertRaisesRegex(ValueError, "below minimum patched floor"):
+            va.verify_sev_snp_report(
+                bad_committed,
+                pub,
+                measurement.hex(),
+                "Milan",
+                True,
+                {},
+                kind="mta_relay",
+                manifest=in_manifest,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

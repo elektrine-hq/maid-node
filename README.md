@@ -10,7 +10,7 @@ RAM-only WireGuard VPN exit node daemon for Elektrine Maid with AMD SEV-SNP atte
 - `src/hardening.rs`: `RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`, `mlockall` (fail-closed under `RAM_ONLY=1`), `statfs`/`fstatfs` tmpfs/ramfs checks, `swapoff -a`, and systemd drop-in-aware volatile journald checks.
 - `src/attestation.rs`: `maid-ram-attest-v1` canonical signing (including `mlockall_active`, `rlimit_core_zero`, and `sev_snp_report_data_version: 2`), fail-closed `/proc/self/exe` SHA-256 hashing, and `/dev/sev-guest` `SNP_GET_REPORT` ioctl.
 - `src/wireguard.rs`: `wg(8)` interface/peer management, `MFD_CLOEXEC` `memfd_create` secret handoff with zero+truncate cleanup, strict `/32`/`/128` subnet-scoped `AllowedIPs`, and fail-closed `iptables`/`ip6tables` (`-w 5`) isolation before interface bring-up.
-- `src/client.rs`: HTTPS-only control-plane client with bounded streaming reads and global-unicast public IP validation.
+- `src/client.rs`: HTTPS-only API client with bounded streaming reads and global-unicast public IP validation.
 - `src/dns_relay.rs`: Optional UDP/TCP DNS relay bound to the WireGuard gateway with pre-bind `SO_BINDTODEVICE`, subnet filtering, query header validation, per-peer rate/connection limits, and read/write/lifetime deadlines.
 
 ## Build and Test
@@ -43,7 +43,7 @@ Or run `python3 scripts/verify_attestations.py` (optionally with `--expected-mea
 
 Configured via environment variables (typically `/etc/elektrine-maid-agent.env`):
 
-- `CONTROL_PLANE_URL` (required): Control-plane `https://` base URL (without `/api`).
+- `CONTROL_PLANE_URL` (required): Elektrine API `https://` base URL (without `/api`).
 - `MAID_FLEET_REGISTRATION_KEY`: One-time fleet bootstrap secret (scrubbed from `MAID_ENV_FILE` after registration).
 - `CREDENTIALS_FILE`: Optional read-only `SERVER_ID` + `API_KEY` file for reboot key rotation under `RAM_ONLY=1`.
 - `NODE_NAME`, `NODE_LOCATION`, `NODE_COUNTRY_CODE`, `NODE_CITY`, `PUBLIC_IP`, `ENDPOINT_HOST`, `ENDPOINT_PORT` (`51820`): Node identity and WireGuard endpoint settings.

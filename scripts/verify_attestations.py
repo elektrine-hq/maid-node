@@ -496,10 +496,16 @@ def verify_manifest_bindings(entry: dict) -> dict:
             "sev_snp_generation",
             "sev_snp_measurement",
             "sev_snp_chip_id_fp",
-            "sev_snp_report_data_version",
         ):
             if entry.get(field) is not None and manifest.get(field) != entry.get(field):
                 raise ValueError(f"manifest {field} disagrees with entry {field}")
+        if entry.get("sev_snp_report_data_version") is not None:
+            if _normalize_rd_version(manifest.get("sev_snp_report_data_version")) != _normalize_rd_version(
+                entry.get("sev_snp_report_data_version")
+            ):
+                raise ValueError(
+                    "manifest sev_snp_report_data_version disagrees with entry sev_snp_report_data_version"
+                )
 
     # If the manifest carries an embedded Ed25519 signature over canonical fields, verify it.
     if isinstance(manifest.get("signature"), str) and manifest["signature"]:
@@ -728,6 +734,18 @@ def split_pem_certs(pem_text: str) -> list[str]:
     )
 
 
+def _normalize_rd_version(val) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s == "v2":
+            return 2
+        if s == "v1":
+            return 1
+    return None
+
+
 def compute_expected_report_data(
     kind: str,
     public_key: str,
@@ -736,9 +754,9 @@ def compute_expected_report_data(
 ) -> tuple[bytes, str]:
     manifest = manifest or {}
     entry = entry or {}
-    rd_ver = manifest.get("sev_snp_report_data_version")
+    rd_ver = _normalize_rd_version(manifest.get("sev_snp_report_data_version"))
     if rd_ver is None:
-        rd_ver = entry.get("sev_snp_report_data_version")
+        rd_ver = _normalize_rd_version(entry.get("sev_snp_report_data_version"))
 
     if kind == "maid_node" and rd_ver == 2:
         attest_pk = manifest.get("attestation_pubkey") or entry.get("attestation_pubkey")
@@ -754,6 +772,47 @@ def compute_expected_report_data(
             + attest_pk.encode("utf-8")
             + b"\x00"
             + agent_sha.encode("utf-8")
+        )
+        return hashlib.sha512(preimage).digest(), "v2"
+
+    if kind == "mta_relay" and rd_ver == 2:
+        hostname = (manifest.get("hostname") or entry.get("subject") or "").strip().rstrip(".").lower()
+        role = manifest.get("role") or ""
+        boot_id = manifest.get("boot_id") or entry.get("boot_id") or ""
+        if not hostname or not role or not boot_id:
+            raise ValueError("mta_relay v2 REPORT_DATA requires hostname, role, and boot_id")
+        preimage = (
+            b"mta-inbound-sev-snp-v2\x00"
+            + public_key.encode("utf-8")
+            + b"\x00"
+            + hostname.encode("utf-8")
+            + b"\x00"
+            + role.encode("utf-8")
+            + b"\x00"
+            + boot_id.encode("utf-8")
+        )
+        return hashlib.sha512(preimage).digest(), "v2"
+
+    if kind == "mta_outbound_relay" and rd_ver == 2:
+        hostname = (manifest.get("hostname") or entry.get("subject") or "").strip().rstrip(".").lower()
+        role = manifest.get("role") or ""
+        boot_id = manifest.get("boot_id") or entry.get("boot_id") or ""
+        seal_key_sha = manifest.get("seal_key_sha256") or entry.get("seal_key_sha256") or ""
+        if not hostname or not role or not boot_id:
+            raise ValueError(
+                "mta_outbound_relay v2 REPORT_DATA requires hostname, role, and boot_id"
+            )
+        preimage = (
+            b"mta-outbound-sev-snp-v2\x00"
+            + public_key.encode("utf-8")
+            + b"\x00"
+            + hostname.encode("utf-8")
+            + b"\x00"
+            + role.encode("utf-8")
+            + b"\x00"
+            + boot_id.encode("utf-8")
+            + b"\x00"
+            + seal_key_sha.lower().encode("utf-8")
         )
         return hashlib.sha512(preimage).digest(), "v2"
 
@@ -894,6 +953,28 @@ def verify_sev_snp_report(
     enforce_tcb_spl_floors(
         gen, bl_spl, tee_spl, snp_spl, ucode_spl, custom_floors=min_tcb_floors
     )
+
+    committed_tcb = raw[0x1E0:0x1E8]
+    if committed_tcb != b"\x00" * 8:
+        enforce_tcb_spl_floors(
+            gen,
+            committed_tcb[0],
+            committed_tcb[1],
+            committed_tcb[6],
+            committed_tcb[7],
+            custom_floors=min_tcb_floors,
+        )
+
+    launch_tcb = raw[0x1F8:0x200]
+    if launch_tcb != b"\x00" * 8:
+        enforce_tcb_spl_floors(
+            gen,
+            launch_tcb[0],
+            launch_tcb[1],
+            launch_tcb[6],
+            launch_tcb[7],
+            custom_floors=min_tcb_floors,
+        )
 
     if skip_kds:
         return f"parsed v{version} ({gen}, rd={rd_label}, {meas_status}, KDS skipped)"
