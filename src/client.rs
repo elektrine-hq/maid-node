@@ -26,9 +26,23 @@ pub struct ControlPlaneClient {
 pub struct PeersResponse {
     pub server: Option<ServerNetwork>,
     #[serde(default)]
+    pub node_mode: Option<String>,
+    #[serde(default)]
+    pub trunks: Vec<ExitTrunk>,
+    #[serde(default)]
     pub peers: Vec<DesiredPeer>,
     #[serde(default)]
     pub remove_peers: Vec<RemovePeer>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ExitTrunk {
+    pub exit_server_id: u64,
+    pub endpoint: String,
+    pub public_key: String,
+    pub local_ip: String,
+    #[serde(default)]
+    pub local_ipv6: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +57,8 @@ pub struct DesiredPeer {
     pub peer_allowed_ips: Option<String>,
     pub allocated_ip: Option<String>,
     pub preshared_key: Option<String>,
+    #[serde(default)]
+    pub exit_server_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -174,6 +190,18 @@ async fn read_bounded_bytes(
     Ok(out)
 }
 
+pub fn is_opt_in_env_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub fn allow_ipify_fallback_from_env() -> bool {
+    is_opt_in_env_enabled(std::env::var("MAID_ALLOW_IPIFY_FALLBACK").ok().as_deref())
+}
+
+pub fn send_peer_dns_header_from_env() -> bool {
+    is_opt_in_env_enabled(std::env::var("MAID_SEND_PEER_DNS_HEADER").ok().as_deref())
+}
+
 impl ControlPlaneClient {
     pub fn new(control_plane_url: &str) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -198,20 +226,31 @@ impl ControlPlaneClient {
         })
     }
 
-    pub async fn detect_public_ip_echo(&self) -> Option<String> {
+    pub async fn detect_public_ip_echo(&self) -> Result<String, String> {
+        if !allow_ipify_fallback_from_env() {
+            return Err(
+                "could not autodetect PUBLIC_IP from routing table and external ipify.org fallback is disabled; set PUBLIC_IP explicitly or set MAID_ALLOW_IPIFY_FALLBACK=1"
+                    .to_string(),
+            );
+        }
         let resp = self
             .http
             .get("https://api.ipify.org")
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .ok()?;
+            .map_err(|e| format!("ipify.org fallback request failed: {e}"))?;
         if !resp.status().is_success() {
-            return None;
+            return Err(format!(
+                "ipify.org fallback returned HTTP {}",
+                resp.status().as_u16()
+            ));
         }
-        let body = read_bounded_bytes(resp, MAX_IPIFY_BYTES).await.ok()?;
-        let text = std::str::from_utf8(&body).ok()?;
+        let body = read_bounded_bytes(resp, MAX_IPIFY_BYTES).await?;
+        let text = std::str::from_utf8(&body)
+            .map_err(|_| "ipify.org fallback returned non-UTF-8 response".to_string())?;
         parse_global_public_ip(text)
+            .ok_or_else(|| "ipify.org fallback did not return a global unicast IP".to_string())
     }
 
     pub async fn register(
@@ -406,18 +445,17 @@ impl ControlPlaneClient {
         peer_ip: IpAddr,
     ) -> Option<Vec<u8>> {
         let url = format!("{}/dns-query/maid/{}", self.base_url, creds.server_id);
-        let resp = self
+        let mut req = self
             .http
             .post(&url)
             .timeout(Duration::from_secs(10))
             .bearer_auth(creds.api_key.as_str())
-            .header("X-Elektrine-Peer", peer_ip.to_string())
             .header("Content-Type", "application/dns-message")
-            .header("Accept", "application/dns-message")
-            .body(packet.to_vec())
-            .send()
-            .await
-            .ok()?;
+            .header("Accept", "application/dns-message");
+        if send_peer_dns_header_from_env() {
+            req = req.header("X-Elektrine-Peer", peer_ip.to_string());
+        }
+        let resp = req.body(packet.to_vec()).send().await.ok()?;
 
         if !resp.status().is_success() {
             return None;
@@ -526,5 +564,25 @@ mod tests {
         assert_eq!(parse_global_public_ip("2001:db8::1"), None);
         assert_eq!(parse_global_public_ip("not-an-ip"), None);
         assert_eq!(parse_global_public_ip(""), None);
+    }
+
+    #[tokio::test]
+    async fn ipify_and_peer_dns_header_are_disabled_by_default() {
+        assert!(!is_opt_in_env_enabled(None));
+        assert!(!is_opt_in_env_enabled(Some("")));
+        assert!(!is_opt_in_env_enabled(Some("0")));
+        assert!(!is_opt_in_env_enabled(Some("false")));
+        assert!(is_opt_in_env_enabled(Some("1")));
+        assert!(is_opt_in_env_enabled(Some("true")));
+        assert!(is_opt_in_env_enabled(Some("yes")));
+
+        if std::env::var_os("MAID_ALLOW_IPIFY_FALLBACK").is_none() {
+            let client = ControlPlaneClient::new("https://elektrine.com").unwrap();
+            let err = client.detect_public_ip_echo().await.unwrap_err();
+            assert!(err.contains("MAID_ALLOW_IPIFY_FALLBACK"), "got: {err}");
+        }
+        if std::env::var_os("MAID_SEND_PEER_DNS_HEADER").is_none() {
+            assert!(!send_peer_dns_header_from_env());
+        }
     }
 }

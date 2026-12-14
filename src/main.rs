@@ -8,11 +8,13 @@ use maid_node::attestation::AttestationIdentity;
 use maid_node::client::{ControlPlaneClient, PeersResponse, RegisterParams};
 use maid_node::config::{Config, NodeCredentials};
 use maid_node::dns_relay::{DnsRelayHandle, spawn_dns_relay};
-use maid_node::hardening::{enforce_ram_only_host, harden_process_ram};
+use maid_node::hardening::{
+    block_sev_snp_derived_key_ioctl, enforce_ram_only_host, harden_process_ram,
+};
 use maid_node::keys::NodeKeys;
 use maid_node::wireguard::{
     apply_peers, count_active_and_load, detect_public_ip_from_route, ensure_interface,
-    interface_up, range_to_ipv6_node_and_net, read_wg_dump, remove_peers,
+    interface_up, range_to_ipv6_node_and_net, read_wg_dump, remove_peers, sync_entry_trunks,
 };
 
 struct SyncState {
@@ -23,16 +25,42 @@ struct SyncState {
     firewall_applied: bool,
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run().await {
+fn main() {
+    // Install RAM hardening and the irreversible seccomp SNP_GET_DERIVED_KEY filter
+    // BEFORE Tokio spawns multi-threaded worker threads so every thread inherits it.
+    let hardening = match harden_process_ram() {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("FATAL: {err}");
+            process::exit(1);
+        }
+    };
+    if let Err(err) = block_sev_snp_derived_key_ioctl() {
+        if std::path::Path::new("/dev/sev-guest").exists() {
+            eprintln!("FATAL: refusing startup on SEV-SNP host: {err}");
+            process::exit(1);
+        }
+        eprintln!("WARN: {err}");
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("FATAL: failed to build Tokio runtime: {err}");
+            process::exit(1);
+        }
+    };
+
+    if let Err(err) = runtime.block_on(run(hardening)) {
         eprintln!("FATAL: {err}");
         process::exit(1);
     }
 }
 
-async fn run() -> Result<(), String> {
-    let hardening = harden_process_ram()?;
+async fn run(hardening: maid_node::hardening::RamHardeningReport) -> Result<(), String> {
     let mut cfg = Config::from_env()?;
     let client = ControlPlaneClient::new(&cfg.control_plane_url)?;
 
@@ -43,10 +71,7 @@ async fn run() -> Result<(), String> {
                 eprintln!("INFO: detected public IP {ip}");
                 ip
             }
-            None => client
-                .detect_public_ip_echo()
-                .await
-                .ok_or_else(|| "could not autodetect PUBLIC_IP; set it explicitly".to_string())?,
+            None => client.detect_public_ip_echo().await?,
         },
     };
 
@@ -244,6 +269,7 @@ async fn reconcile_full(
     };
 
     if cfg.dns_filtering_relay
+        && !cfg.is_entry_mode()
         && dns_handle.is_none()
         && let Some(ref srv) = resp.server
         && let Some(ref range) = srv.internal_ip_range
@@ -353,6 +379,18 @@ async fn sync_peers(
         &resp.remove_peers,
     )
     .await;
+
+    if cfg.is_entry_mode() || resp.node_mode.as_deref() == Some("entry") {
+        sync_entry_trunks(
+            cfg,
+            keys,
+            range,
+            active_v6_net.as_deref(),
+            &resp.trunks,
+            &resp.peers,
+        )
+        .await;
+    }
     Some(resp)
 }
 

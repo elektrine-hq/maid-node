@@ -1048,6 +1048,131 @@ class VerifyAttestationsTests(unittest.TestCase):
                 manifest=in_manifest,
             )
 
+        # Fix committed_tcb to patched Milan, set launch_tcb (0x1F0..0x1F8) below floor -> must reject!
+        raw[0x1E7] = 213
+        raw[0x1F0] = 4
+        raw[0x1F1] = 0
+        raw[0x1F6] = 23  # below 24
+        raw[0x1F7] = 213
+        bad_launch = base64.b64encode(bytes(raw)).decode("ascii")
+        with self.assertRaisesRegex(ValueError, "below minimum patched floor"):
+            va.verify_sev_snp_report(
+                bad_launch,
+                pub,
+                measurement.hex(),
+                "Milan",
+                True,
+                {},
+                kind="mta_relay",
+                manifest=in_manifest,
+            )
+
+        # Servury Milan hypervisor pins reported_tcb.snp_spl=23 while committed_tcb & launch_tcb >= 24 -> passes!
+        raw[0x186] = 23
+        raw[0x1F6] = 24
+        servury_ok = va.verify_sev_snp_report(
+            base64.b64encode(bytes(raw)).decode("ascii"),
+            pub,
+            measurement.hex(),
+            "Milan",
+            True,
+            {},
+            kind="mta_relay",
+            manifest={k: v for k, v in in_manifest.items() if k != "sev_snp_report_data_version"},
+        )
+        self.assertIn("rd=v2", servury_ok)
+
+    def test_edge_node_and_mta_outbound_manifest_and_report_data(self) -> None:
+        pub = base64.b64encode(b"\x33" * 32).decode("ascii")
+        bin_sha = "a" * 64
+        ech_sha = "b" * 64
+        ohttp_sha = "c" * 64
+        spki_sha = "d" * 64
+
+        edge_manifest_v3 = {
+            "version": "edge-ram-attest-v1",
+            "site_name": "edge-bg-1",
+            "public_key": pub,
+            "boot_id": "edge-boot-1",
+            "boot_digest": "deadbeef01020304",
+            "kernel_release": "6.12.0-elektrine",
+            "binary_sha256": bin_sha,
+            "ech_sha256": ech_sha,
+            "ohttp_sha256": ohttp_sha,
+            "tls_spki_sha256": spki_sha,
+            "ram_only_verified": True,
+            "amd_sev_snp": True,
+            "sev_snp_report_data_version": 3,
+        }
+        edge_entry = {
+            "kind": "edge_node",
+            "subject": "edge-bg-1",
+            "kt_address": "_edge-edge-bg-1@elektrine.internal",
+            "public_key": pub,
+            "binary_sha256": bin_sha,
+            "version": "edge-ram-attest-v1",
+            "boot_id": "edge-boot-1",
+            "boot_digest": "deadbeef01020304",
+            "kernel_release": "6.12.0-elektrine",
+            "ram_only_verified": True,
+            "amd_sev_snp": True,
+            "sev_snp_report_data_version": 3,
+            "manifest_json": json.dumps(edge_manifest_v3),
+        }
+        parsed_edge = va.verify_manifest_bindings(edge_entry)
+        self.assertEqual(parsed_edge["site_name"], "edge-bg-1")
+
+        rd_v3, ver_v3 = va.compute_expected_report_data("edge_node", pub, manifest=edge_manifest_v3)
+        self.assertEqual(ver_v3, "v3")
+        self.assertEqual(
+            rd_v3,
+            hashlib.sha512(
+                b"elektrine-edge-sev-snp-v3\x00"
+                + pub.encode()
+                + b"\x00edge-bg-1\x00edge-boot-1\x00"
+                + ech_sha.encode()
+                + b"\x00"
+                + ohttp_sha.encode()
+                + b"\x00"
+                + spki_sha.encode()
+            ).digest(),
+        )
+
+        edge_manifest_v2 = dict(edge_manifest_v3, sev_snp_report_data_version=2)
+        edge_manifest_v2.pop("tls_spki_sha256")
+        rd_v2, ver_v2 = va.compute_expected_report_data("edge_node", pub, manifest=edge_manifest_v2)
+        self.assertEqual(ver_v2, "v2")
+        self.assertEqual(
+            rd_v2,
+            hashlib.sha512(
+                b"elektrine-edge-sev-snp-v2\x00"
+                + pub.encode()
+                + b"\x00edge-bg-1\x00edge-boot-1\x00"
+                + ech_sha.encode()
+                + b"\x00"
+                + ohttp_sha.encode()
+            ).digest(),
+        )
+
+        out_manifest = {
+            "version": "mta-outbound-attest-v1",
+            "hostname": "mx.elektrine.com",
+            "public_key": pub,
+            "binary_sha256": bin_sha,
+            "boot_id": "mx-out-1",
+            "boot_digest": "abcd1234",
+            "kernel_release": "6.12.0",
+            "ram_only_verified": True,
+        }
+        out_entry = {
+            "kind": "mta_outbound_relay",
+            "subject": "mx.elektrine.com",
+            "public_key": pub,
+            "binary_sha256": bin_sha,
+            "manifest_json": json.dumps(out_manifest),
+        }
+        self.assertEqual(va.verify_manifest_bindings(out_entry)["hostname"], "mx.elektrine.com")
+
 
 if __name__ == "__main__":
     unittest.main()

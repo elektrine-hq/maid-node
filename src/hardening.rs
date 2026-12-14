@@ -4,6 +4,486 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use data_encoding::HEXLOWER;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const RUNTIME_INVARIANTS_VERSION: &str = "zero-log-invariants-v1";
+
+pub const FORBIDDEN_SHELL_PATHS: &[&str] = &[
+    "/usr/sbin/sshd",
+    "/sbin/sshd",
+    "/usr/bin/ssh",
+    "/usr/sbin/dropbear",
+    "/usr/bin/dropbear",
+    "/usr/sbin/telnetd",
+    "/usr/sbin/in.telnetd",
+    "/usr/sbin/rshd",
+    "/usr/sbin/in.rshd",
+    "/usr/bin/sudo",
+    "/bin/su",
+    "/usr/bin/su",
+    "/bin/login",
+    "/usr/bin/login",
+    "/sbin/agetty",
+    "/usr/sbin/agetty",
+];
+
+// Synthetic `/proc/net` row pointing at syslog port 514 (0x0202) in ESTABLISHED
+// state, used to fail closed when `/proc/net/*` tables cannot be read while
+// preserving `verify_digest()` consistency (`zero_unauthorized_outbound_sockets
+// == unauthorized_outbound_ports.is_empty()`).
+#[cfg(any(target_os = "linux", test))]
+const UNREADABLE_PROC_NET_SENTINEL: &str =
+    "   0: 00000000:0000 00000000:0202 01 0:0 0:0 0 0 0 0 1\n";
+
+pub const FORBIDDEN_TELEMETRY_PORTS: &[u16] = &[
+    514, 2003, 2004, 4317, 4318, 5044, 6514, 8125, 9090, 9200, 9300, 24224,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeInvariants {
+    pub version: String,
+    pub zero_writable_block_mounts: bool,
+    pub writable_non_tmpfs_mounts: Vec<String>,
+    pub swap_total_kb: u64,
+    pub zero_swap: bool,
+    pub zero_shell_or_ssh_binaries: bool,
+    pub found_shell_paths: Vec<String>,
+    pub zero_unauthorized_outbound_sockets: bool,
+    pub unauthorized_outbound_ports: Vec<u16>,
+    pub all_passed: bool,
+    pub invariants_digest_hex: String,
+}
+
+impl RuntimeInvariants {
+    pub fn from_inputs(
+        proc_mounts: &str,
+        proc_meminfo: &str,
+        present_shell_paths: &[&str],
+        proc_net_contents: &[&str],
+    ) -> Self {
+        let (zero_writable_block_mounts, writable_non_tmpfs_mounts) =
+            audit_proc_mounts(proc_mounts);
+        let swap_total_kb = parse_proc_meminfo_swap_kb(proc_meminfo);
+        let zero_swap = swap_total_kb == 0;
+        let (zero_shell_or_ssh_binaries, found_shell_paths) =
+            audit_shell_paths(present_shell_paths);
+        let (zero_unauthorized_outbound_sockets, unauthorized_outbound_ports) =
+            audit_proc_net_outbound_sockets(proc_net_contents);
+        let all_passed = zero_writable_block_mounts
+            && zero_swap
+            && zero_shell_or_ssh_binaries
+            && zero_unauthorized_outbound_sockets;
+
+        let mut inv = Self {
+            version: String::from(RUNTIME_INVARIANTS_VERSION),
+            zero_writable_block_mounts,
+            writable_non_tmpfs_mounts,
+            swap_total_kb,
+            zero_swap,
+            zero_shell_or_ssh_binaries,
+            found_shell_paths,
+            zero_unauthorized_outbound_sockets,
+            unauthorized_outbound_ports,
+            all_passed,
+            invariants_digest_hex: String::new(),
+        };
+        inv.invariants_digest_hex = inv.compute_digest_hex();
+        inv
+    }
+
+    pub fn canonical_digest_input(&self) -> String {
+        let mut mounts = self.writable_non_tmpfs_mounts.clone();
+        mounts.sort();
+        mounts.dedup();
+
+        let mut shells = self.found_shell_paths.clone();
+        shells.sort();
+        shells.dedup();
+
+        let mut ports = self.unauthorized_outbound_ports.clone();
+        ports.sort_unstable();
+        ports.dedup();
+        let ports_str: Vec<String> = ports.iter().map(u16::to_string).collect();
+
+        format!(
+            "{version}\n\
+             all_passed={all_passed}\n\
+             found_shell_paths={found_shell_paths}\n\
+             swap_total_kb={swap_total_kb}\n\
+             unauthorized_outbound_ports={unauthorized_outbound_ports}\n\
+             writable_non_tmpfs_mounts={writable_non_tmpfs_mounts}\n\
+             zero_shell_or_ssh_binaries={zero_shell_or_ssh_binaries}\n\
+             zero_swap={zero_swap}\n\
+             zero_unauthorized_outbound_sockets={zero_unauthorized_outbound_sockets}\n\
+             zero_writable_block_mounts={zero_writable_block_mounts}\n",
+            version = self.version,
+            all_passed = self.all_passed,
+            found_shell_paths = shells.join(","),
+            swap_total_kb = self.swap_total_kb,
+            unauthorized_outbound_ports = ports_str.join(","),
+            writable_non_tmpfs_mounts = mounts.join(","),
+            zero_shell_or_ssh_binaries = self.zero_shell_or_ssh_binaries,
+            zero_swap = self.zero_swap,
+            zero_unauthorized_outbound_sockets = self.zero_unauthorized_outbound_sockets,
+            zero_writable_block_mounts = self.zero_writable_block_mounts,
+        )
+    }
+
+    pub fn compute_digest_hex(&self) -> String {
+        let canonical = self.canonical_digest_input();
+        let digest = Sha256::digest(canonical.as_bytes());
+        HEXLOWER.encode(&digest)
+    }
+
+    pub fn verify_digest(&self) -> bool {
+        if self.version != RUNTIME_INVARIANTS_VERSION {
+            return false;
+        }
+        let expected_all = self.zero_writable_block_mounts
+            && self.zero_swap
+            && self.zero_shell_or_ssh_binaries
+            && self.zero_unauthorized_outbound_sockets;
+        if self.all_passed != expected_all {
+            return false;
+        }
+        if self.zero_writable_block_mounts != self.writable_non_tmpfs_mounts.is_empty() {
+            return false;
+        }
+        if self.zero_swap != (self.swap_total_kb == 0) {
+            return false;
+        }
+        if self.zero_shell_or_ssh_binaries != self.found_shell_paths.is_empty() {
+            return false;
+        }
+        if self.zero_unauthorized_outbound_sockets != self.unauthorized_outbound_ports.is_empty() {
+            return false;
+        }
+        let expected = self.compute_digest_hex();
+        constant_time_eq(self.invariants_digest_hex.as_bytes(), expected.as_bytes())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+struct MountEntry<'a> {
+    device: &'a str,
+    mount_point: &'a str,
+    fstype: &'a str,
+    options: &'a str,
+}
+
+pub fn audit_proc_mounts(content: &str) -> (bool, Vec<String>) {
+    let mut mounts = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(device) = parts.next() else { continue };
+        let Some(mount_point) = parts.next() else {
+            continue;
+        };
+        let Some(fstype) = parts.next() else { continue };
+        let Some(options) = parts.next() else {
+            continue;
+        };
+        mounts.push(MountEntry {
+            device,
+            mount_point,
+            fstype,
+            options,
+        });
+    }
+
+    let mut writable = Vec::new();
+    for entry in &mounts {
+        let is_ro = entry.options.split(',').any(|o| o == "ro");
+        let is_rw = entry.options.split(',').any(|o| o == "rw") || !is_ro;
+        if !is_rw {
+            continue;
+        }
+
+        if is_persistent_block_device(entry.device) {
+            writable.push(entry.mount_point.to_string());
+        } else if entry.fstype == "overlay" {
+            if !overlay_upper_is_volatile(entry.options, &mounts) {
+                writable.push(entry.mount_point.to_string());
+            }
+        } else if !is_allowed_volatile_or_pseudo_fs(entry.fstype) {
+            writable.push(entry.mount_point.to_string());
+        }
+    }
+
+    writable.sort();
+    writable.dedup();
+    (writable.is_empty(), writable)
+}
+
+fn is_persistent_block_device(device: &str) -> bool {
+    device.starts_with("/dev/sd")
+        || device.starts_with("/dev/vd")
+        || device.starts_with("/dev/nvme")
+        || device.starts_with("/dev/mmcblk")
+        || device.starts_with("/dev/xvd")
+        || device.starts_with("/dev/mapper/")
+        || device.starts_with("/dev/dm-")
+        || device.starts_with("/dev/md")
+}
+
+fn is_allowed_volatile_or_pseudo_fs(fstype: &str) -> bool {
+    fstype.starts_with("cgroup")
+        || matches!(
+            fstype,
+            "tmpfs"
+                | "ramfs"
+                | "rootfs"
+                | "proc"
+                | "sysfs"
+                | "devtmpfs"
+                | "devpts"
+                | "securityfs"
+                | "efivarfs"
+                | "squashfs"
+                | "erofs"
+                | "pstore"
+                | "bpf"
+                | "tracefs"
+                | "debugfs"
+                | "configfs"
+                | "fusectl"
+                | "mqueue"
+                | "hugetlbfs"
+                | "autofs"
+                | "nsfs"
+                | "binfmt_misc"
+                | "selinuxfs"
+        )
+}
+
+fn overlay_upper_is_volatile(options: &str, mounts: &[MountEntry<'_>]) -> bool {
+    let Some(upper_path) = options
+        .split(',')
+        .find_map(|opt| opt.strip_prefix("upperdir="))
+        .filter(|p| !p.is_empty())
+    else {
+        return false;
+    };
+
+    if path_backed_by_volatile_fs(upper_path, mounts) {
+        return true;
+    }
+
+    if let Some(stripped) = upper_path.strip_prefix("/newroot")
+        && stripped.starts_with('/')
+    {
+        return path_backed_by_volatile_fs(stripped, mounts);
+    }
+
+    false
+}
+
+fn path_backed_by_volatile_fs(path: &str, mounts: &[MountEntry<'_>]) -> bool {
+    let mut best_len = 0usize;
+    let mut best_fs: Option<&str> = None;
+    for entry in mounts {
+        if entry.fstype == "overlay" {
+            continue;
+        }
+        let mp = entry.mount_point;
+        let matches = mp == "/"
+            || path == mp
+            || path
+                .strip_prefix(mp)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches && mp.len() >= best_len {
+            best_len = mp.len();
+            best_fs = Some(entry.fstype);
+        }
+    }
+
+    matches!(best_fs, Some("tmpfs" | "ramfs"))
+}
+
+pub fn parse_proc_meminfo_swap_kb(content: &str) -> u64 {
+    for line in content.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("SwapTotal:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|num| num.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+        }
+    }
+    0
+}
+
+pub fn audit_shell_paths(present_paths: &[&str]) -> (bool, Vec<String>) {
+    let mut found = Vec::new();
+    for raw in present_paths {
+        let trimmed = raw.trim();
+        if FORBIDDEN_SHELL_PATHS.contains(&trimmed) {
+            found.push(trimmed.to_string());
+        }
+    }
+    found.sort();
+    found.dedup();
+    (found.is_empty(), found)
+}
+
+pub fn audit_proc_net_outbound_sockets(proc_net_contents: &[&str]) -> (bool, Vec<u16>) {
+    if proc_net_contents.is_empty() {
+        return (false, vec![514]);
+    }
+    let mut listen_ports = std::collections::HashSet::new();
+    for content in proc_net_contents {
+        for line in content.lines() {
+            let mut cols = line.split_whitespace();
+            let Some(sl) = cols.next() else { continue };
+            if !sl.ends_with(':') {
+                continue;
+            }
+            let Some(local_addr) = cols.next() else {
+                continue;
+            };
+            let Some(_rem_addr) = cols.next() else {
+                continue;
+            };
+            let Some(st_hex) = cols.next() else {
+                continue;
+            };
+            if let Ok(0x0A) = u8::from_str_radix(st_hex, 16)
+                && let Some((_ip, port_hex)) = local_addr.rsplit_once(':')
+                && let Ok(port) = u16::from_str_radix(port_hex, 16)
+                && port != 0
+            {
+                listen_ports.insert(port);
+            }
+        }
+    }
+
+    let mut ports = Vec::new();
+    for content in proc_net_contents {
+        for line in content.lines() {
+            let mut cols = line.split_whitespace();
+            let Some(sl) = cols.next() else { continue };
+            if !sl.ends_with(':') {
+                continue;
+            }
+            let Some(local_addr) = cols.next() else {
+                continue;
+            };
+            let Some(rem_addr) = cols.next() else {
+                continue;
+            };
+            let Some(st_hex) = cols.next() else {
+                continue;
+            };
+            let local_port = local_addr
+                .rsplit_once(':')
+                .and_then(|(_, p)| u16::from_str_radix(p, 16).ok())
+                .unwrap_or(0);
+            let Some((_rem_ip, rem_port_hex)) = rem_addr.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(rem_port) = u16::from_str_radix(rem_port_hex, 16) else {
+                continue;
+            };
+            let Ok(state) = u8::from_str_radix(st_hex, 16) else {
+                continue;
+            };
+            // Exempt accepted inbound connections targeting our own listening sockets
+            // (where the remote client's ephemeral source port may coincide with a forbidden port).
+            if state == 0x01 && listen_ports.contains(&local_port) {
+                continue;
+            }
+            if rem_port != 0
+                && matches!(state, 0x01 | 0x02 | 0x07)
+                && FORBIDDEN_TELEMETRY_PORTS.contains(&rem_port)
+            {
+                ports.push(rem_port);
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    (ports.is_empty(), ports)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_proc_net_tables(paths: &[(&str, bool)]) -> Vec<String> {
+    let mut proc_net_owned = Vec::new();
+    let mut read_failed = false;
+
+    for &(path, required) in paths {
+        match fs::read_to_string(path) {
+            Ok(content) => proc_net_owned.push(content),
+            Err(err) if !required && err.kind() == ErrorKind::NotFound => {
+                // IPv6 kernel module disabled; IPv4 tables are still required.
+            }
+            Err(_) => {
+                read_failed = true;
+            }
+        }
+    }
+
+    if read_failed || proc_net_owned.is_empty() {
+        proc_net_owned.push(String::from(UNREADABLE_PROC_NET_SENTINEL));
+    }
+
+    proc_net_owned
+}
+
+#[cfg(target_os = "linux")]
+pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
+    let proc_mounts = fs::read_to_string("/proc/mounts")
+        .unwrap_or_else(|_| String::from("/dev/unknown / unknown rw 0 0\n"));
+
+    let proc_meminfo = match fs::read_to_string("/proc/meminfo") {
+        Ok(content) if content.contains("SwapTotal:") => content,
+        _ => format!("SwapTotal: {} kB\n", u64::MAX),
+    };
+
+    let present_shells: Vec<&str> = FORBIDDEN_SHELL_PATHS
+        .iter()
+        .copied()
+        .filter(|path| fs::symlink_metadata(path).is_ok())
+        .collect();
+
+    let proc_net_owned = read_proc_net_tables(&[
+        ("/proc/net/tcp", true),
+        ("/proc/net/tcp6", false),
+        ("/proc/net/udp", true),
+        ("/proc/net/udp6", false),
+    ]);
+    let proc_net_refs: Vec<&str> = proc_net_owned.iter().map(String::as_str).collect();
+
+    RuntimeInvariants::from_inputs(&proc_mounts, &proc_meminfo, &present_shells, &proc_net_refs)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
+    // Non-Linux hosts cannot inspect `/proc/mounts` or `/proc/meminfo`; fail
+    // closed instead of fabricating `all_passed = true`.
+    RuntimeInvariants::from_inputs(
+        "/dev/unknown / unknown rw 0 0\n",
+        &format!("SwapTotal: {} kB\n", u64::MAX),
+        &[],
+        &[],
+    )
+}
+
 #[cfg(target_os = "linux")]
 const TMPFS_MAGIC_U64: u64 = 0x0102_1994;
 #[cfg(target_os = "linux")]
@@ -440,6 +920,208 @@ pub fn journald_config_is_volatile(contents: &str) -> bool {
     )
 }
 
+/// Linux `/dev/sev-guest` `SNP_GET_DERIVED_KEY` ioctl command (`_IOWR('S', 0x01, struct snp_guest_request_ioctl)`).
+pub const SNP_GET_DERIVED_KEY_IOCTL: u32 = 0xC020_5301;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// Builds an irreversible 9-instruction cBPF seccomp filter that:
+/// 1. Rejects non-native syscall ABIs (preventing 32-bit compat syscall bypasses).
+/// 2. Rejects `ioctl(_, SNP_GET_DERIVED_KEY, _)` (`0xC0205301`) with `EPERM`,
+///    preventing `maid-node` (which opens `/dev/sev-guest` for `SNP_GET_REPORT`)
+///    from ever deriving the AMD SEV-SNP VCEK vault sealing key.
+/// 3. Allows all other syscalls and ioctls (including `SNP_GET_REPORT`).
+pub const fn build_sev_snp_derived_key_seccomp_filter(
+    audit_arch: u32,
+    sys_ioctl: u32,
+) -> [SockFilter; 11] {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    const OFF_NR: u32 = 0;
+    const OFF_ARCH: u32 = 4;
+    const OFF_ARG1_LO: u32 = 24;
+
+    [
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARCH,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 1,
+            jf: 0,
+            k: audit_arch,
+        },
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_EPERM,
+        },
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_NR,
+        },
+        SockFilter {
+            code: BPF_JMP_JGE_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        },
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_EPERM,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 3,
+            k: sys_ioctl,
+        },
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARG1_LO,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 1,
+            k: SNP_GET_DERIVED_KEY_IOCTL,
+        },
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_EPERM,
+        },
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn is_single_threaded_linux() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|line| line.strip_prefix("Threads:"))
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        })
+        == Some(1)
+}
+
+/// Irreversibly blocks `/dev/sev-guest` `SNP_GET_DERIVED_KEY` across all threads.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    const SECCOMP_SET_MODE_FILTER: libc::c_long = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: libc::c_long = 1;
+
+    #[cfg(target_arch = "x86_64")]
+    const ARCH_AND_SYSCALLS: (u32, u32, libc::c_long) = (0xC000_003E, 16, 317);
+    #[cfg(target_arch = "aarch64")]
+    const ARCH_AND_SYSCALLS: (u32, u32, libc::c_long) = (0xC000_00B7, 29, 277);
+
+    let (audit_arch, sys_ioctl, sys_seccomp) = ARCH_AND_SYSCALLS;
+    let filter = build_sev_snp_derived_key_seccomp_filter(audit_arch, sys_ioctl);
+    let prog = SockFprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
+    };
+
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes scalar arguments only.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_NO_NEW_PRIVS,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // SAFETY: `prog` references the valid stack-allocated 11-instruction cBPF filter for the syscall duration.
+    let rc = unsafe {
+        libc::syscall(
+            sys_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            SECCOMP_FILTER_FLAG_TSYNC,
+            std::ptr::addr_of!(prog) as libc::c_long,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let tsync_err = std::io::Error::last_os_error();
+
+    if is_single_threaded_linux() {
+        // SAFETY: `prog` remains valid for the prctl fallback while single-threaded.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                std::ptr::addr_of!(prog) as libc::c_ulong,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
+    }
+
+    Err(format!(
+        "failed to install seccomp SNP_GET_DERIVED_KEY filter (tsync rc={rc}, err={tsync_err})"
+    ))
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
+    Err("unsupported Linux architecture for SEV-SNP seccomp filter".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +1233,96 @@ tmpfs /run/elektrine-maid tmpfs rw,nosuid,nodev,mode=700 0 0
         fs::write(base.join("machine-id"), b"log").unwrap();
         assert!(!check_var_log_journal_empty_or_absent(&base));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_invariants_parsers_and_digest_verification() {
+        let clean_mounts = "\
+rootfs / rootfs rw 0 0
+proc /proc proc rw 0 0
+tmpfs /run tmpfs rw 0 0
+overlay / overlay rw,lowerdir=/ro,upperdir=/run/upper 0 0
+";
+        let clean_proc_net = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1
+";
+        let clean = RuntimeInvariants::from_inputs(
+            clean_mounts,
+            "SwapTotal: 0 kB\n",
+            &[],
+            &[clean_proc_net],
+        );
+        assert!(clean.all_passed);
+        assert!(clean.verify_digest());
+        assert_eq!(
+            clean.invariants_digest_hex,
+            "a7a33cd6da76a6cd3ba3622ba8d895149c61c8473fd2511b018952ffabf81875"
+        );
+        // Empty /proc/net inputs must fail closed (matching elektrine-core::runtime_invariants).
+        assert_eq!(audit_proc_net_outbound_sockets(&[]), (false, vec![514]));
+
+        let golden_dirty = RuntimeInvariants::from_inputs(
+            "/dev/vda1 / ext4 rw 0 0\n/dev/nvme0n1p1 /var/log xfs rw 0 0\n",
+            "SwapTotal: 2048 kB\n",
+            &["/usr/sbin/sshd", "/usr/bin/sudo", "/bin/sh"],
+            &["   0: 0A000002:9000 C0A8010A:1972 01 0:0 0:0 0 0 0 1 1\n\
+                1: 0A000002:9001 C0A8010A:0202 07 0:0 0:0 0 0 0 2 1\n"],
+        );
+        assert!(!golden_dirty.all_passed);
+        assert!(golden_dirty.verify_digest());
+        assert_eq!(
+            golden_dirty.found_shell_paths,
+            vec!["/usr/bin/sudo", "/usr/sbin/sshd"]
+        );
+
+        let dirty = RuntimeInvariants::from_inputs(
+            "/dev/vda1 / ext4 rw 0 0\n",
+            "SwapTotal: 1024 kB\n",
+            &["/usr/sbin/dropbear", "/usr/sbin/sshd", "/bin/bash"],
+            &["   0: 0A000002:9000 C0A8010A:1972 01 0:0 0:0 0 0 0 1 1\n"],
+        );
+        assert!(!dirty.all_passed);
+        assert!(!dirty.zero_writable_block_mounts);
+        assert_eq!(dirty.writable_non_tmpfs_mounts, vec!["/"]);
+        assert_eq!(dirty.swap_total_kb, 1024);
+        assert!(!dirty.zero_swap);
+        assert_eq!(
+            dirty.found_shell_paths,
+            vec!["/usr/sbin/dropbear", "/usr/sbin/sshd"]
+        );
+        assert_eq!(dirty.unauthorized_outbound_ports, vec![6514]);
+        assert!(dirty.verify_digest());
+
+        // Missing required /proc/net table fails closed with sentinel port 514.
+        let unreadable_net = read_proc_net_tables(&[("/nonexistent/proc/net/tcp", true)]);
+        let net_refs: Vec<&str> = unreadable_net.iter().map(String::as_str).collect();
+        let failed_net = RuntimeInvariants::from_inputs(clean_mounts, "SwapTotal: 0 kB\n", &[], &net_refs);
+        assert!(!failed_net.zero_unauthorized_outbound_sockets);
+        assert!(!failed_net.all_passed);
+        assert_eq!(failed_net.unauthorized_outbound_ports, vec![514]);
+        assert!(failed_net.verify_digest());
+
+        let mut forged = dirty.clone();
+        forged.all_passed = true;
+        forged.invariants_digest_hex = forged.compute_digest_hex();
+        assert!(!forged.verify_digest());
+
+        let live = collect_live_runtime_invariants();
+        assert_eq!(live.version, RUNTIME_INVARIANTS_VERSION);
+        assert!(live.verify_digest());
+    }
+
+    #[test]
+    fn sev_snp_derived_key_seccomp_filter_blocks_derived_key_ioctl() {
+        let filter = build_sev_snp_derived_key_seccomp_filter(0xC000_003E, 16);
+        assert_eq!(filter.len(), 11);
+        assert_eq!(filter[1].k, 0xC000_003E);
+        assert_eq!(filter[4].k, 0x4000_0000);
+        assert_eq!(filter[5].k, 0x0005_0001);
+        assert_eq!(filter[6].k, 16);
+        assert_eq!(filter[8].k, SNP_GET_DERIVED_KEY_IOCTL);
+        assert_eq!(filter[9].k, 0x0005_0001); // SECCOMP_RET_ERRNO | EPERM
+        assert_eq!(filter[10].k, 0x7FFF_0000); // SECCOMP_RET_ALLOW
     }
 }

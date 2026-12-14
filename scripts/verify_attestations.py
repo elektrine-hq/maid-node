@@ -17,12 +17,15 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 ARK_FINGERPRINTS = {
     "Milan": "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd",
     "Genoa": "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",
+    "Turin": "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a",
 }
 
 # Minimum patched TCB SPL floors per AMD generation (CVE-2024-56161 / AMD-SB-3019).
@@ -43,7 +46,7 @@ OID_HWID = "1.3.6.1.4.1.3704.1.4"
 DEFAULT_KT_ORIGIN = "elektrine.com/kt/v1"
 DEFAULT_KT_PUBKEY_B64 = "vmrV/+F76kPT0WSuknBzqRHecQbN0al4+FafqKfc+74="
 DEFAULT_KT_WITNESSES = {
-    "witness-bg.elektrine.com": "s+tj5mdFFZDIinxr/lFYDNyUyq+dhtAvB5cyPJp5Lrg=",
+    "witness-bg.elektrine.com": "8yHeMPDFaJuHXJynIKhPToB8LfWyFm5TvEfU23HulwA=",
     "witness-ns2.elektrine.com": "bmgkxtNr2lNmgqpbZRl4KKjAbw2R0p17LG9p3C/xbhg=",
 }
 
@@ -86,34 +89,53 @@ def fetch_bytes(
     *,
     allow_insecure_http: bool = False,
     max_bytes: int = MAX_HTTP_BODY_BYTES,
+    max_retries: int = 3,
 ) -> bytes:
     validate_fetch_url(url, allow_insecure_http=allow_insecure_http)
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "maid-node-verify/2.0"},
     )
-    with _HTTP_OPENER.open(req, timeout=20) as resp:
-        cl_header = resp.headers.get("Content-Length")
-        if cl_header is not None:
-            try:
-                content_length = int(cl_header.strip())
-            except ValueError as exc:
-                raise ValueError(f"invalid Content-Length header from {url}") from exc
-            if content_length < 0 or content_length > max_bytes:
-                raise ValueError(
-                    f"response Content-Length {content_length} exceeds limit of {max_bytes} bytes"
-                )
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = resp.read(min(65536, max_bytes - total + 1))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"response body from {url} exceeds limit of {max_bytes} bytes")
-            chunks.append(chunk)
-        return b"".join(chunks)
+    attempt = 0
+    while True:
+        try:
+            with _HTTP_OPENER.open(req, timeout=20) as resp:
+                cl_header = resp.headers.get("Content-Length")
+                if cl_header is not None:
+                    try:
+                        content_length = int(cl_header.strip())
+                    except ValueError as exc:
+                        raise ValueError(f"invalid Content-Length header from {url}") from exc
+                    if content_length < 0 or content_length > max_bytes:
+                        raise ValueError(
+                            f"response Content-Length {content_length} exceeds limit of {max_bytes} bytes"
+                        )
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(min(65536, max_bytes - total + 1))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(
+                            f"response body from {url} exceeds limit of {max_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 503) and attempt < max_retries:
+                retry_after_raw = exc.headers.get("Retry-After") if exc.headers else None
+                delay = min(10.0, 2.0 ** (attempt + 1))
+                if retry_after_raw:
+                    try:
+                        delay = min(10.0, max(1.0, float(retry_after_raw.strip())))
+                    except ValueError:
+                        pass
+                time.sleep(delay)
+                attempt += 1
+                continue
+            raise
 
 
 def fetch_json(
@@ -468,18 +490,44 @@ def verify_manifest_bindings(entry: dict) -> dict:
             raise ValueError(
                 f"maid_node kt_address {entry.get('kt_address')!r} != {expected_addr!r}"
             )
-    elif kind == "mta_relay":
+    elif kind in ("mta_relay", "mta_outbound_relay"):
         if manifest.get("hostname") != entry.get("subject"):
             raise ValueError("manifest hostname disagrees with entry subject")
         if manifest.get("public_key") != entry.get("public_key"):
             raise ValueError("manifest public_key disagrees with entry public_key")
+        if kind == "mta_outbound_relay" and manifest.get("binary_sha256") is None:
+            if entry.get("binary_sha256") not in (None, "", "0" * 64):
+                raise ValueError(
+                    "mta_outbound_relay manifest omits binary_sha256 but entry has non-zero binary_sha256"
+                )
+        elif manifest.get("binary_sha256") != entry.get("binary_sha256"):
+            raise ValueError("manifest binary_sha256 disagrees with entry binary_sha256")
+    elif kind == "edge_node":
+        site_name = str(manifest.get("site_name") or "").strip().lower()
+        subject = str(entry.get("subject") or "").strip().lower()
+        if not site_name or site_name != subject:
+            raise ValueError("manifest site_name disagrees with entry subject")
+        if manifest.get("public_key") != entry.get("public_key"):
+            raise ValueError("manifest public_key disagrees with entry public_key")
         if manifest.get("binary_sha256") != entry.get("binary_sha256"):
             raise ValueError("manifest binary_sha256 disagrees with entry binary_sha256")
+        expected_addr = f"_edge-{site_name}@elektrine.internal"
+        if entry.get("kt_address", "").lower() != expected_addr:
+            raise ValueError(
+                f"edge_node kt_address {entry.get('kt_address')!r} != {expected_addr!r}"
+            )
     else:
         raise ValueError(f"unsupported attestation entry kind: {kind!r}")
 
     for field in ("version", "boot_id", "boot_digest", "kernel_release", "ram_only_verified"):
         if field in entry and entry[field] is not None:
+            if (
+                field == "kernel_release"
+                and kind == "mta_outbound_relay"
+                and manifest.get(field) is None
+                and entry[field] in ("", "unknown")
+            ):
+                continue
             if manifest.get(field) != entry[field]:
                 raise ValueError(f"manifest {field} disagrees with entry {field}")
 
@@ -489,17 +537,27 @@ def verify_manifest_bindings(entry: dict) -> dict:
                 "manifest attestation_pubkey disagrees with entry attestation_pubkey"
             )
 
+    if manifest.get("amd_sev_snp") is True and entry.get("amd_sev_snp") is False:
+        raise ValueError("manifest claims amd_sev_snp=true but entry downgraded to false")
+
     if entry.get("amd_sev_snp") or entry.get("sev_snp_report"):
-        if manifest.get("amd_sev_snp") is not True:
+        if manifest.get("amd_sev_snp") is not True and not entry.get("sev_snp_report"):
             raise ValueError("entry claims SEV-SNP but manifest amd_sev_snp is not true")
         for field in (
             "sev_snp_generation",
             "sev_snp_measurement",
             "sev_snp_chip_id_fp",
         ):
-            if entry.get(field) is not None and manifest.get(field) != entry.get(field):
+            if (
+                entry.get(field) is not None
+                and manifest.get(field) is not None
+                and manifest.get(field) != entry.get(field)
+            ):
                 raise ValueError(f"manifest {field} disagrees with entry {field}")
-        if entry.get("sev_snp_report_data_version") is not None:
+        if (
+            entry.get("sev_snp_report_data_version") is not None
+            and manifest.get("sev_snp_report_data_version") is not None
+        ):
             if _normalize_rd_version(manifest.get("sev_snp_report_data_version")) != _normalize_rd_version(
                 entry.get("sev_snp_report_data_version")
             ):
@@ -739,11 +797,183 @@ def _normalize_rd_version(val) -> int | None:
         return val
     if isinstance(val, str):
         s = val.strip().lower()
+        if s == "v3":
+            return 3
         if s == "v2":
             return 2
         if s == "v1":
             return 1
     return None
+
+
+def compute_expected_report_data_candidates(
+    kind: str,
+    public_key: str,
+    manifest: dict | None = None,
+    entry: dict | None = None,
+) -> list[tuple[bytes, str]]:
+    manifest = manifest or {}
+    entry = entry or {}
+    rd_ver = _normalize_rd_version(manifest.get("sev_snp_report_data_version"))
+    if rd_ver is None:
+        rd_ver = _normalize_rd_version(entry.get("sev_snp_report_data_version"))
+    v1 = (hashlib.sha512(public_key.encode("utf-8")).digest(), "v1")
+
+    if kind == "maid_node":
+        attest_pk = manifest.get("attestation_pubkey") or entry.get("attestation_pubkey")
+        agent_sha = manifest.get("agent_sha256") or entry.get("binary_sha256")
+        if rd_ver == 2:
+            if not isinstance(attest_pk, str) or not attest_pk:
+                raise ValueError("sev_snp_report_data_version=2 requires attestation_pubkey")
+            if not isinstance(agent_sha, str) or len(agent_sha) != 64:
+                raise ValueError("sev_snp_report_data_version=2 requires 64-hex agent_sha256")
+            preimage = (
+                b"maid-sev-snp-v2\x00"
+                + public_key.encode("utf-8")
+                + b"\x00"
+                + attest_pk.encode("utf-8")
+                + b"\x00"
+                + agent_sha.encode("utf-8")
+            )
+            return [(hashlib.sha512(preimage).digest(), "v2")]
+        if (
+            rd_ver is None
+            and isinstance(attest_pk, str)
+            and attest_pk
+            and isinstance(agent_sha, str)
+            and len(agent_sha) == 64
+        ):
+            preimage = (
+                b"maid-sev-snp-v2\x00"
+                + public_key.encode("utf-8")
+                + b"\x00"
+                + attest_pk.encode("utf-8")
+                + b"\x00"
+                + agent_sha.encode("utf-8")
+            )
+            return [(hashlib.sha512(preimage).digest(), "v2"), v1]
+        return [v1]
+
+    if kind == "mta_relay":
+        hostname = (
+            (manifest.get("hostname") or entry.get("subject") or "").strip().rstrip(".").lower()
+        )
+        role = manifest.get("role") or ""
+        boot_id = manifest.get("boot_id") or entry.get("boot_id") or ""
+        if rd_ver == 2:
+            if not hostname or not role or not boot_id:
+                raise ValueError("mta_relay v2 REPORT_DATA requires hostname, role, and boot_id")
+            preimage = (
+                b"mta-inbound-sev-snp-v2\x00"
+                + public_key.encode("utf-8")
+                + b"\x00"
+                + hostname.encode("utf-8")
+                + b"\x00"
+                + role.encode("utf-8")
+                + b"\x00"
+                + boot_id.encode("utf-8")
+            )
+            return [(hashlib.sha512(preimage).digest(), "v2")]
+        if rd_ver is None and hostname and role and boot_id:
+            preimage = (
+                b"mta-inbound-sev-snp-v2\x00"
+                + public_key.encode("utf-8")
+                + b"\x00"
+                + hostname.encode("utf-8")
+                + b"\x00"
+                + role.encode("utf-8")
+                + b"\x00"
+                + boot_id.encode("utf-8")
+            )
+            return [(hashlib.sha512(preimage).digest(), "v2"), v1]
+        return [v1]
+
+    if kind == "mta_outbound_relay":
+        hostname = (
+            (manifest.get("hostname") or entry.get("subject") or "").strip().rstrip(".").lower()
+        )
+        role = manifest.get("role") or ""
+        boot_id = manifest.get("boot_id") or entry.get("boot_id") or ""
+        seal_key_sha = manifest.get("seal_key_sha256") or entry.get("seal_key_sha256") or ""
+        if rd_ver == 2:
+            if not hostname or not role or not boot_id:
+                raise ValueError(
+                    "mta_outbound_relay v2 REPORT_DATA requires hostname, role, and boot_id"
+                )
+            preimage = (
+                b"mta-outbound-sev-snp-v2\x00"
+                + public_key.encode("utf-8")
+                + b"\x00"
+                + hostname.encode("utf-8")
+                + b"\x00"
+                + role.encode("utf-8")
+                + b"\x00"
+                + boot_id.encode("utf-8")
+                + b"\x00"
+                + seal_key_sha.lower().encode("utf-8")
+            )
+            return [(hashlib.sha512(preimage).digest(), "v2")]
+        if rd_ver is None and hostname and role and boot_id:
+            preimage = (
+                b"mta-outbound-sev-snp-v2\x00"
+                + public_key.encode("utf-8")
+                + b"\x00"
+                + hostname.encode("utf-8")
+                + b"\x00"
+                + role.encode("utf-8")
+                + b"\x00"
+                + boot_id.encode("utf-8")
+                + b"\x00"
+                + seal_key_sha.lower().encode("utf-8")
+            )
+            return [(hashlib.sha512(preimage).digest(), "v2"), v1]
+        return [v1]
+
+    if kind == "edge_node":
+        site_name = str(manifest.get("site_name") or entry.get("subject") or "").strip().lower()
+        boot_id = str(manifest.get("boot_id") or entry.get("boot_id") or "")
+        ech_sha = str(manifest.get("ech_sha256") or entry.get("ech_sha256") or ("0" * 64)).lower()
+        ohttp_sha = str(
+            manifest.get("ohttp_sha256") or entry.get("ohttp_sha256") or ("0" * 64)
+        ).lower()
+        tls_spki = str(
+            manifest.get("tls_spki_sha256") or entry.get("tls_spki_sha256") or ""
+        ).strip().lower()
+        if not site_name or not boot_id:
+            raise ValueError("edge_node REPORT_DATA requires site_name and boot_id")
+        if rd_ver == 3 or (rd_ver != 2 and re.fullmatch(r"[0-9a-f]{64}", tls_spki)):
+            if not re.fullmatch(r"[0-9a-f]{64}", tls_spki):
+                raise ValueError("edge_node v3 REPORT_DATA requires 64-hex tls_spki_sha256")
+            preimage = (
+                b"elektrine-edge-sev-snp-v3\x00"
+                + public_key.encode("utf-8")
+                + b"\x00"
+                + site_name.encode("utf-8")
+                + b"\x00"
+                + boot_id.encode("utf-8")
+                + b"\x00"
+                + ech_sha.encode("utf-8")
+                + b"\x00"
+                + ohttp_sha.encode("utf-8")
+                + b"\x00"
+                + tls_spki.encode("utf-8")
+            )
+            return [(hashlib.sha512(preimage).digest(), "v3")]
+        preimage = (
+            b"elektrine-edge-sev-snp-v2\x00"
+            + public_key.encode("utf-8")
+            + b"\x00"
+            + site_name.encode("utf-8")
+            + b"\x00"
+            + boot_id.encode("utf-8")
+            + b"\x00"
+            + ech_sha.encode("utf-8")
+            + b"\x00"
+            + ohttp_sha.encode("utf-8")
+        )
+        return [(hashlib.sha512(preimage).digest(), "v2")]
+
+    return [v1]
 
 
 def compute_expected_report_data(
@@ -752,71 +982,9 @@ def compute_expected_report_data(
     manifest: dict | None = None,
     entry: dict | None = None,
 ) -> tuple[bytes, str]:
-    manifest = manifest or {}
-    entry = entry or {}
-    rd_ver = _normalize_rd_version(manifest.get("sev_snp_report_data_version"))
-    if rd_ver is None:
-        rd_ver = _normalize_rd_version(entry.get("sev_snp_report_data_version"))
-
-    if kind == "maid_node" and rd_ver == 2:
-        attest_pk = manifest.get("attestation_pubkey") or entry.get("attestation_pubkey")
-        agent_sha = manifest.get("agent_sha256") or entry.get("binary_sha256")
-        if not isinstance(attest_pk, str) or not attest_pk:
-            raise ValueError("sev_snp_report_data_version=2 requires attestation_pubkey")
-        if not isinstance(agent_sha, str) or len(agent_sha) != 64:
-            raise ValueError("sev_snp_report_data_version=2 requires 64-hex agent_sha256")
-        preimage = (
-            b"maid-sev-snp-v2\x00"
-            + public_key.encode("utf-8")
-            + b"\x00"
-            + attest_pk.encode("utf-8")
-            + b"\x00"
-            + agent_sha.encode("utf-8")
-        )
-        return hashlib.sha512(preimage).digest(), "v2"
-
-    if kind == "mta_relay" and rd_ver == 2:
-        hostname = (manifest.get("hostname") or entry.get("subject") or "").strip().rstrip(".").lower()
-        role = manifest.get("role") or ""
-        boot_id = manifest.get("boot_id") or entry.get("boot_id") or ""
-        if not hostname or not role or not boot_id:
-            raise ValueError("mta_relay v2 REPORT_DATA requires hostname, role, and boot_id")
-        preimage = (
-            b"mta-inbound-sev-snp-v2\x00"
-            + public_key.encode("utf-8")
-            + b"\x00"
-            + hostname.encode("utf-8")
-            + b"\x00"
-            + role.encode("utf-8")
-            + b"\x00"
-            + boot_id.encode("utf-8")
-        )
-        return hashlib.sha512(preimage).digest(), "v2"
-
-    if kind == "mta_outbound_relay" and rd_ver == 2:
-        hostname = (manifest.get("hostname") or entry.get("subject") or "").strip().rstrip(".").lower()
-        role = manifest.get("role") or ""
-        boot_id = manifest.get("boot_id") or entry.get("boot_id") or ""
-        seal_key_sha = manifest.get("seal_key_sha256") or entry.get("seal_key_sha256") or ""
-        if not hostname or not role or not boot_id:
-            raise ValueError(
-                "mta_outbound_relay v2 REPORT_DATA requires hostname, role, and boot_id"
-            )
-        preimage = (
-            b"mta-outbound-sev-snp-v2\x00"
-            + public_key.encode("utf-8")
-            + b"\x00"
-            + hostname.encode("utf-8")
-            + b"\x00"
-            + role.encode("utf-8")
-            + b"\x00"
-            + boot_id.encode("utf-8")
-            + b"\x00"
-            + seal_key_sha.lower().encode("utf-8")
-        )
-        return hashlib.sha512(preimage).digest(), "v2"
-
-    return hashlib.sha512(public_key.encode("utf-8")).digest(), "v1"
+    return compute_expected_report_data_candidates(kind, public_key, manifest=manifest, entry=entry)[
+        0
+    ]
 
 
 def enforce_tcb_spl_floors(
@@ -912,13 +1080,20 @@ def verify_sev_snp_report(
         raise ValueError(f"SEV-SNP FLAGS.SIGNING_KEY must be 0 (VCEK), got {signing_key}")
 
     report_data = raw[0x50:0x90]
-    expected_report_data, rd_label = compute_expected_report_data(
+    candidates = compute_expected_report_data_candidates(
         kind, public_key, manifest=manifest, entry=entry
     )
+    matched_label: str | None = None
+    for expected_rd, cand_label in candidates:
+        if hmac.compare_digest(report_data, expected_rd):
+            matched_label = cand_label
+            break
+    if matched_label is None:
+        tried = "/".join(lbl for _, lbl in candidates)
+        raise ValueError(f"REPORT_DATA mismatch ({tried})")
+    rd_label = matched_label
     if require_report_data_v2 and kind == "maid_node" and rd_label != "v2":
         raise ValueError("Maid SEV-SNP entry does not use v2 key-bound REPORT_DATA")
-    if not hmac.compare_digest(report_data, expected_report_data):
-        raise ValueError(f"REPORT_DATA mismatch ({rd_label})")
 
     measurement = raw[0x90:0xC0].hex()
     if logged_measurement and measurement != logged_measurement.lower():
@@ -950,12 +1125,9 @@ def verify_sev_snp_report(
     if gen not in ARK_FINGERPRINTS:
         raise ValueError(f"unknown AMD generation {gen!r}")
 
-    enforce_tcb_spl_floors(
-        gen, bl_spl, tee_spl, snp_spl, ucode_spl, custom_floors=min_tcb_floors
-    )
-
     committed_tcb = raw[0x1E0:0x1E8]
-    if committed_tcb != b"\x00" * 8:
+    has_committed = committed_tcb != b"\x00" * 8
+    if has_committed:
         enforce_tcb_spl_floors(
             gen,
             committed_tcb[0],
@@ -965,8 +1137,10 @@ def verify_sev_snp_report(
             custom_floors=min_tcb_floors,
         )
 
-    launch_tcb = raw[0x1F8:0x200]
-    if launch_tcb != b"\x00" * 8:
+    # SEV-SNP ABI: LAUNCH_TCB is at offset 0x1F0..0x1F8 (8 bytes).
+    launch_tcb = raw[0x1F0:0x1F8]
+    has_launch = launch_tcb != b"\x00" * 8
+    if has_launch:
         enforce_tcb_spl_floors(
             gen,
             launch_tcb[0],
@@ -975,6 +1149,29 @@ def verify_sev_snp_report(
             launch_tcb[7],
             custom_floors=min_tcb_floors,
         )
+
+    # Match server-side `Elektrine.Security.SevSnp` & `sev_snp_browser_verify.js`:
+    # Some Milan SEV-SNP hypervisors (e.g. Servury Blackbox) pin `reported_tcb`
+    # via SNP_SET_EXT_CONFIG to `snp_spl = 23` for VCEK/sealed-key stability
+    # across host PSP updates while running patched PSP firmware
+    # (`committed_tcb.snp_spl >= 24`, `launch_tcb.snp_spl >= 24`) and patched
+    # microcode (`ucode_spl >= 213`). When both `committed_tcb` and `launch_tcb`
+    # are present and pass the full Milan floor, allow `reported_tcb.snp_spl >= 23`.
+    reported_floors = min_tcb_floors
+    if (
+        min_tcb_floors is None
+        and gen == "Milan"
+        and has_committed
+        and has_launch
+        and MIN_TCB_SPL_FLOORS["Milan"]["snp_spl"] == 24
+    ):
+        reported_floors = {
+            **MIN_TCB_SPL_FLOORS,
+            "Milan": {**MIN_TCB_SPL_FLOORS["Milan"], "snp_spl": 23},
+        }
+    enforce_tcb_spl_floors(
+        gen, bl_spl, tee_spl, snp_spl, ucode_spl, custom_floors=reported_floors
+    )
 
     if skip_kds:
         return f"parsed v{version} ({gen}, rd={rd_label}, {meas_status}, KDS skipped)"
@@ -1112,6 +1309,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify Elektrine KT and SEV-SNP attestations.")
     parser.add_argument("--base-url", default="https://elektrine.com")
     parser.add_argument("--limit", type=int, default=25)
+    parser.add_argument(
+        "--kind",
+        choices=("maid_node", "mta_relay", "mta_outbound_relay", "edge_node"),
+        default=None,
+        help="Optional attestation log kind filter.",
+    )
     parser.add_argument("--skip-amd-kds", action="store_true")
     parser.add_argument("--kt-origin", default=DEFAULT_KT_ORIGIN)
     parser.add_argument(
@@ -1133,7 +1336,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--expected-measurement",
         action="append",
-        help="Pinned 96-hex SEV-SNP UKI launch measurement allowlist (repeatable).",
+        help="Pinned 96-hex SEV-SNP UKI launch measurement allowlist (repeatable; checks latest entry per subject unless --all-entries is passed).",
+    )
+    parser.add_argument(
+        "--latest",
+        action="store_true",
+        help="Verify only the latest log entry per (kind, subject) instead of all historical entries.",
+    )
+    parser.add_argument(
+        "--all-entries",
+        action="store_true",
+        help="Verify every historical entry in the log window even when --expected-measurement is set.",
     )
     parser.add_argument(
         "--require-report-data-v2",
@@ -1157,8 +1370,11 @@ def main(argv: list[str] | None = None) -> int:
 
     base = args.base_url.rstrip("/")
     try:
+        log_params = {"limit": str(args.limit)}
+        if args.kind:
+            log_params["kind"] = args.kind
         log_data = fetch_json(
-            f"{base}/api/attestations/log?limit={args.limit}",
+            f"{base}/api/attestations/log?{urllib.parse.urlencode(log_params)}",
             allow_insecure_http=args.allow_insecure_http,
         )
         checkpoint_text = fetch_bytes(
@@ -1205,6 +1421,16 @@ def main(argv: list[str] | None = None) -> int:
     if not entries:
         print("FAIL: no entries returned by /api/attestations/log", file=sys.stderr)
         return 1
+
+    if (args.latest or pinned_measurements) and not args.all_entries:
+        seen_subjects: set[tuple[str, str]] = set()
+        latest_entries: list[dict] = []
+        for entry in entries:
+            key = (str(entry.get("kind") or ""), str(entry.get("subject") or "").lower())
+            if key not in seen_subjects:
+                seen_subjects.add(key)
+                latest_entries.append(entry)
+        entries = latest_entries
 
     kds_cache: dict = {}
     failures = 0

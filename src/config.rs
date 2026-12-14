@@ -39,6 +39,7 @@ pub struct Config {
     pub pq_psk_port: u16,
     pub max_users: u64,
     pub dns_filtering_relay: bool,
+    pub node_mode: String,
     pub env_file: PathBuf,
 }
 
@@ -78,6 +79,7 @@ impl fmt::Debug for Config {
             .field("pq_psk_port", &self.pq_psk_port)
             .field("max_users", &self.max_users)
             .field("dns_filtering_relay", &self.dns_filtering_relay)
+            .field("node_mode", &self.node_mode)
             .field("env_file", &self.env_file)
             .finish()
     }
@@ -152,6 +154,13 @@ impl Config {
             validate_interface_name(iface)?;
         }
 
+        let node_mode = env_trimmed("MAID_NODE_MODE")
+            .unwrap_or_else(|| "exit".to_string())
+            .to_ascii_lowercase();
+        if !matches!(node_mode.as_str(), "exit" | "entry") {
+            return Err(format!("invalid MAID_NODE_MODE: {node_mode:?} (expected exit or entry)"));
+        }
+
         Ok(Self {
             control_plane_url,
             fleet_registration_key: Zeroizing::new(
@@ -182,11 +191,16 @@ impl Config {
             pq_psk_port: env_u16("MAID_PQ_PSK_PORT", 51821)?,
             max_users: env_u64("MAID_AGENT_MAX_USERS", 100)?.max(1),
             dns_filtering_relay: env_bool("DNS_FILTERING_RELAY", false),
+            node_mode,
             env_file: PathBuf::from(
                 env_trimmed("MAID_ENV_FILE")
                     .unwrap_or_else(|| "/etc/elektrine-maid-agent.env".to_string()),
             ),
         })
+    }
+
+    pub fn is_entry_mode(&self) -> bool {
+        self.node_mode == "entry"
     }
 
     pub fn api_base(&self) -> String {
@@ -203,17 +217,18 @@ impl Config {
 
     pub fn load_credentials(&self) -> Result<Option<NodeCredentials>, String> {
         let state_file = self.state_file();
-        let src = if file_non_empty(&state_file) {
-            state_file
-        } else if let Some(ref cred_file) = self.credentials_file
+        if file_non_empty(&state_file) {
+            return read_credentials_file(&state_file).map(Some);
+        }
+        if let Some(ref cred_file) = self.credentials_file
             && file_non_empty(cred_file)
         {
-            cred_file.clone()
-        } else {
-            return Ok(None);
-        };
+            return read_credentials_file(cred_file).map(Some);
+        }
 
-        read_credentials_file(&src).map(Some)
+        let env_server_id = env_trimmed("SERVER_ID").or_else(|| env_trimmed("MAID_SERVER_ID"));
+        let env_api_key = env_trimmed("API_KEY").or_else(|| env_trimmed("MAID_API_KEY"));
+        parse_credentials_env_pair(env_server_id.as_deref(), env_api_key.as_deref())
     }
 
     pub fn save_credentials(&self, creds: &NodeCredentials) -> Result<(), String> {
@@ -379,6 +394,42 @@ pub fn parse_credentials_str(content: &str) -> Result<NodeCredentials, String> {
     }
 }
 
+pub fn parse_credentials_env_pair(
+    server_id_raw: Option<&str>,
+    api_key_raw: Option<&str>,
+) -> Result<Option<NodeCredentials>, String> {
+    let server_id_trimmed = server_id_raw.map(str::trim).filter(|s| !s.is_empty());
+    let api_key_trimmed = api_key_raw.map(str::trim).filter(|s| !s.is_empty());
+    match (server_id_trimmed, api_key_trimmed) {
+        (Some(sid_str), Some(key_str)) => {
+            let server_id = sid_str
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| "invalid SERVER_ID format".to_string())?;
+            validate_api_key(key_str)?;
+            Ok(Some(NodeCredentials {
+                server_id,
+                api_key: Zeroizing::new(key_str.to_string()),
+            }))
+        }
+        (Some(sid_str), None) => {
+            // Validate SERVER_ID format early if provided alone; still allow fleet registration fallback.
+            sid_str
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| "invalid SERVER_ID format".to_string())?;
+            Ok(None)
+        }
+        (None, Some(key_str)) => {
+            validate_api_key(key_str)?;
+            Ok(None)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 pub fn validate_api_key(key: &str) -> Result<(), String> {
     if key.is_empty()
         || !key.bytes().all(|b| {
@@ -537,6 +588,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_credentials_env_pair_supports_env_fallback_and_validates() {
+        assert_eq!(parse_credentials_env_pair(None, None).unwrap(), None);
+        assert_eq!(
+            parse_credentials_env_pair(None, Some("only_key_no_id")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_credentials_env_pair(Some("12"), None).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_credentials_env_pair(Some("42"), Some("uk_key_123")).unwrap(),
+            Some(NodeCredentials {
+                server_id: 42,
+                api_key: Zeroizing::new("uk_key_123".to_string()),
+            })
+        );
+        assert!(parse_credentials_env_pair(Some("0"), Some("uk_key_123")).is_err());
+        assert!(parse_credentials_env_pair(Some("abc"), Some("uk_key_123")).is_err());
+        assert!(parse_credentials_env_pair(Some("42"), Some("bad space")).is_err());
+    }
+
+    #[test]
     fn debug_redacts_secrets() {
         let creds = NodeCredentials {
             server_id: 9,
@@ -640,6 +714,7 @@ mod tests {
             pq_psk_port: 51821,
             max_users: 100,
             dns_filtering_relay: false,
+            node_mode: "exit".to_string(),
             env_file: env_file.clone(),
         };
 

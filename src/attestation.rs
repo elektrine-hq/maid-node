@@ -10,7 +10,8 @@ use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::hardening::{
-    RamHardeningReport, check_readonly_root, check_volatile_journal, path_on_tmpfs, read_swap_bytes,
+    RamHardeningReport, RuntimeInvariants, check_readonly_root, check_volatile_journal,
+    collect_live_runtime_invariants, path_on_tmpfs, read_swap_bytes,
 };
 use crate::keys::NodeKeys;
 
@@ -45,6 +46,7 @@ pub struct LiveMeasurements {
     pub mlockall_active: bool,
     pub rlimit_core_zero: bool,
     pub sev_snp_report: Option<String>,
+    pub runtime_invariants: RuntimeInvariants,
 }
 
 impl AttestationIdentity {
@@ -108,11 +110,14 @@ impl AttestationIdentity {
             mlockall_active: self.mlockall_active,
             rlimit_core_zero: self.rlimit_core_zero,
             sev_snp_report,
+            runtime_invariants: collect_live_runtime_invariants(),
         };
         self.sign_measurements(keys, live)
     }
 
     pub fn sign_measurements(&self, keys: &NodeKeys, live: LiveMeasurements) -> JsonValue {
+        let invariants_digest = live.runtime_invariants.invariants_digest_hex.clone();
+
         let mut fields = BTreeMap::new();
         fields.insert("agent_sha256".to_string(), self.agent_sha256.clone());
         fields.insert("attested_at".to_string(), live.attested_at.clone());
@@ -129,6 +134,10 @@ impl AttestationIdentity {
         fields.insert(
             "rlimit_core_zero".to_string(),
             live.rlimit_core_zero.to_string(),
+        );
+        fields.insert(
+            "runtime_invariants_digest".to_string(),
+            invariants_digest.clone(),
         );
         if let Some(ref report) = live.sev_snp_report {
             fields.insert("sev_snp_report".to_string(), report.clone());
@@ -166,6 +175,8 @@ impl AttestationIdentity {
             "ram_only": self.ram_only,
             "readonly_root": live.readonly_root,
             "rlimit_core_zero": live.rlimit_core_zero,
+            "runtime_invariants_digest": invariants_digest,
+            "runtime_invariants": live.runtime_invariants,
             "sev_snp_report_data_version": SEV_SNP_REPORT_DATA_VERSION,
             "state_on_tmpfs": live.state_on_tmpfs,
             "swap_bytes": live.swap_bytes,
@@ -408,6 +419,7 @@ mod tests {
         assert!(id1.boot_id.len() <= 128);
         assert_ne!(id1.agent_sha256, "0".repeat(64));
 
+        let inv = RuntimeInvariants::from_inputs("", "SwapTotal: 0 kB\n", &[], &[]);
         let p = id1.sign_measurements(
             &keys1,
             LiveMeasurements {
@@ -419,12 +431,18 @@ mod tests {
                 mlockall_active: true,
                 rlimit_core_zero: true,
                 sev_snp_report: None,
+                runtime_invariants: inv.clone(),
             },
         );
         assert_eq!(p["version"], ATTESTATION_VERSION);
         assert_eq!(p["sev_snp_report_data_version"], 2);
         assert_eq!(p["mlockall_active"], true);
         assert_eq!(p["rlimit_core_zero"], true);
+        assert_eq!(p["runtime_invariants_digest"], inv.invariants_digest_hex);
+        let parsed_inv: RuntimeInvariants =
+            serde_json::from_value(p["runtime_invariants"].clone()).unwrap();
+        assert!(parsed_inv.verify_digest());
+        assert_eq!(parsed_inv.invariants_digest_hex, inv.invariants_digest_hex);
 
         let pub_bytes = BASE64
             .decode(p["attestation_pubkey"].as_str().unwrap().as_bytes())
@@ -438,7 +456,10 @@ mod tests {
         let obj = p.as_object().unwrap();
         let mut sorted = BTreeMap::new();
         for (k, v) in obj {
-            if matches!(k.as_str(), "version" | "attestation_pubkey" | "signature") {
+            if matches!(
+                k.as_str(),
+                "version" | "attestation_pubkey" | "signature" | "runtime_invariants"
+            ) {
                 continue;
             }
             let s = match v {
@@ -451,6 +472,11 @@ mod tests {
         }
         let canonical = build_canonical_payload(&sorted);
         assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
+
+        let mut tampered_sorted = sorted.clone();
+        tampered_sorted.insert("runtime_invariants_digest".to_string(), "f".repeat(64));
+        let tampered_canonical = build_canonical_payload(&tampered_sorted);
+        assert!(vk.verify(tampered_canonical.as_bytes(), &sig).is_err());
     }
 
     #[test]

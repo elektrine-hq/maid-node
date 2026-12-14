@@ -12,7 +12,7 @@ use data_encoding::BASE64;
 use tokio::process::Command;
 use zeroize::Zeroizing;
 
-use crate::client::{DesiredPeer, PeerStatReport, RemovePeer};
+use crate::client::{DesiredPeer, ExitTrunk, PeerStatReport, RemovePeer};
 use crate::config::{Config, validate_interface_name};
 use crate::keys::NodeKeys;
 
@@ -436,38 +436,55 @@ async fn enable_forwarding_and_nat(
     )
     .await;
 
-    let nat_check = masquerade_args("-C", range, &egress);
-    if run_iptables("iptables", &nat_check).await.is_err() {
-        let nat_add = masquerade_args("-A", range, &egress);
-        run_iptables("iptables", &nat_add).await.map_err(|err| {
-            format!("failed to add IPv4 NAT MASQUERADE for {range} via {egress}: {err}")
-        })?;
-        eprintln!("INFO: added NAT MASQUERADE for {range} via {egress}");
-    }
+    if cfg.is_entry_mode() {
+        // Zero-egress invariant for Elektrine Grid `maid_entry` co-op nodes:
+        // NEVER install NAT MASQUERADE or FORWARD out the public interface.
+        // Client WireGuard traffic may ONLY exit via encrypted `wgt*` trunks.
+        flush_iptables_rule(
+            "iptables",
+            &["-D", "FORWARD", "-i", &cfg.wg_interface, "-o", &egress, "-j", "ACCEPT"],
+        )
+        .await;
+        ensure_rule_top(
+            "iptables",
+            "FORWARD",
+            &["-i", &cfg.wg_interface, "-o", &egress, "-j", "DROP"],
+        )
+        .await?;
+    } else {
+        let nat_check = masquerade_args("-C", range, &egress);
+        if run_iptables("iptables", &nat_check).await.is_err() {
+            let nat_add = masquerade_args("-A", range, &egress);
+            run_iptables("iptables", &nat_add).await.map_err(|err| {
+                format!("failed to add IPv4 NAT MASQUERADE for {range} via {egress}: {err}")
+            })?;
+            eprintln!("INFO: added NAT MASQUERADE for {range} via {egress}");
+        }
 
-    ensure_rule_top(
-        "iptables",
-        "FORWARD",
-        &["-i", &cfg.wg_interface, "-o", &egress, "-j", "ACCEPT"],
-    )
-    .await?;
-    ensure_rule_top(
-        "iptables",
-        "FORWARD",
-        &[
-            "-i",
-            &egress,
-            "-o",
-            &cfg.wg_interface,
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "RELATED,ESTABLISHED",
-            "-j",
-            "ACCEPT",
-        ],
-    )
-    .await?;
+        ensure_rule_top(
+            "iptables",
+            "FORWARD",
+            &["-i", &cfg.wg_interface, "-o", &egress, "-j", "ACCEPT"],
+        )
+        .await?;
+        ensure_rule_top(
+            "iptables",
+            "FORWARD",
+            &[
+                "-i",
+                &egress,
+                "-o",
+                &cfg.wg_interface,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT",
+            ],
+        )
+        .await?;
+    }
 
     flush_iptables_rule(
         "iptables",
@@ -710,37 +727,60 @@ async fn enable_forwarding_and_nat(
         let valid_egress6 =
             egress6.filter(|e| validate_interface_name(e).is_ok() && e != &cfg.wg_interface);
         if let (Some(v6_net), Some(egress6)) = (v6_net, valid_egress6) {
-            let nat_check = masquerade_args("-C", v6_net, &egress6);
-            if run_iptables("ip6tables", &nat_check).await.is_err() {
-                let nat_add = masquerade_args("-A", v6_net, &egress6);
-                run_iptables("ip6tables", &nat_add).await.map_err(|err| {
-                    format!("failed to add IPv6 NAT MASQUERADE for {v6_net} via {egress6}: {err}")
-                })?;
-                eprintln!("INFO: added IPv6 NAT MASQUERADE for {v6_net} via {egress6}");
+            if cfg.is_entry_mode() {
+                flush_iptables_rule(
+                    "ip6tables",
+                    &[
+                        "-D",
+                        "FORWARD",
+                        "-i",
+                        &cfg.wg_interface,
+                        "-o",
+                        &egress6,
+                        "-j",
+                        "ACCEPT",
+                    ],
+                )
+                .await;
+                ensure_rule_top(
+                    "ip6tables",
+                    "FORWARD",
+                    &["-i", &cfg.wg_interface, "-o", &egress6, "-j", "DROP"],
+                )
+                .await?;
+            } else {
+                let nat_check = masquerade_args("-C", v6_net, &egress6);
+                if run_iptables("ip6tables", &nat_check).await.is_err() {
+                    let nat_add = masquerade_args("-A", v6_net, &egress6);
+                    run_iptables("ip6tables", &nat_add).await.map_err(|err| {
+                        format!("failed to add IPv6 NAT MASQUERADE for {v6_net} via {egress6}: {err}")
+                    })?;
+                    eprintln!("INFO: added IPv6 NAT MASQUERADE for {v6_net} via {egress6}");
+                }
+                ensure_rule_top(
+                    "ip6tables",
+                    "FORWARD",
+                    &["-i", &cfg.wg_interface, "-o", &egress6, "-j", "ACCEPT"],
+                )
+                .await?;
+                ensure_rule_top(
+                    "ip6tables",
+                    "FORWARD",
+                    &[
+                        "-i",
+                        &egress6,
+                        "-o",
+                        &cfg.wg_interface,
+                        "-m",
+                        "conntrack",
+                        "--ctstate",
+                        "RELATED,ESTABLISHED",
+                        "-j",
+                        "ACCEPT",
+                    ],
+                )
+                .await?;
             }
-            ensure_rule_top(
-                "ip6tables",
-                "FORWARD",
-                &["-i", &cfg.wg_interface, "-o", &egress6, "-j", "ACCEPT"],
-            )
-            .await?;
-            ensure_rule_top(
-                "ip6tables",
-                "FORWARD",
-                &[
-                    "-i",
-                    &egress6,
-                    "-o",
-                    &cfg.wg_interface,
-                    "-m",
-                    "conntrack",
-                    "--ctstate",
-                    "RELATED,ESTABLISHED",
-                    "-j",
-                    "ACCEPT",
-                ],
-            )
-            .await?;
         }
 
         flush_iptables_rule(
@@ -1305,6 +1345,211 @@ async fn ensure_rule_top(bin: &str, chain: &str, spec: &[&str]) -> Result<(), St
     Ok(())
 }
 
+pub fn trunk_iface_name(exit_server_id: u64) -> String {
+    format!("wgt{exit_server_id}")
+}
+
+pub fn trunk_routing_table(exit_server_id: u64) -> u32 {
+    1000 + (exit_server_id % 20_000) as u32
+}
+
+pub fn valid_trunk_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Reconciles WireGuard exit trunks (`wgt<exit_id>`) and per-client policy
+/// routing (`ip rule from <client_ip>/32 lookup <table_id>`) on an Elektrine
+/// Grid `maid_entry` co-op node.
+pub async fn sync_entry_trunks(
+    cfg: &Config,
+    keys: &NodeKeys,
+    client_range: &str,
+    client_v6_net: Option<&str>,
+    trunks: &[ExitTrunk],
+    peers: &[DesiredPeer],
+) {
+    let mut active_tables: HashSet<u64> = HashSet::new();
+    let priv_secret = keys.wg_private_line();
+
+    for trunk in trunks {
+        let iface = trunk_iface_name(trunk.exit_server_id);
+        if validate_interface_name(&iface).is_err()
+            || !valid_wg_key(&trunk.public_key)
+            || !valid_ipv4_cidr(&trunk.local_ip)
+            || !valid_trunk_endpoint(&trunk.endpoint)
+        {
+            eprintln!(
+                "WARN: skipping invalid exit trunk for exit_server_id={}",
+                trunk.exit_server_id
+            );
+            continue;
+        }
+
+        let _ = run_cmd("ip", &["link", "add", "dev", &iface, "type", "wireguard"]).await;
+        let Ok(priv_fd) = SecretFd::new("maid-wg-trunk-priv", &priv_secret) else {
+            eprintln!("WARN: failed to allocate secret fd for trunk {iface}");
+            continue;
+        };
+        let wg_res = run_cmd_with_secret_stdin(
+            "wg",
+            &[
+                "set",
+                &iface,
+                "private-key",
+                &priv_fd.child_stdin_path(),
+                "peer",
+                &trunk.public_key,
+                "endpoint",
+                &trunk.endpoint,
+                "allowed-ips",
+                "0.0.0.0/0,::/0",
+                "persistent-keepalive",
+                "25",
+            ],
+            &priv_fd,
+        )
+        .await;
+        drop(priv_fd);
+        if let Err(err) = wg_res {
+            eprintln!("WARN: failed to configure trunk {iface}: {err}");
+            continue;
+        }
+
+        let _ = run_cmd("ip", &["address", "replace", &trunk.local_ip, "dev", &iface]).await;
+        if let Some(ref v6) = trunk.local_ipv6
+            && valid_ipv6_cidr(v6)
+        {
+            let _ = run_cmd("ip", &["-6", "address", "replace", v6, "dev", &iface]).await;
+        }
+        if let Err(err) = run_cmd("ip", &["link", "set", "up", "dev", &iface]).await {
+            eprintln!("WARN: failed to bring up trunk {iface}: {err}");
+            continue;
+        }
+
+        let table = trunk_routing_table(trunk.exit_server_id).to_string();
+        let _ = run_cmd(
+            "ip",
+            &["route", "replace", "default", "dev", &iface, "table", &table],
+        )
+        .await;
+        if trunk.local_ipv6.is_some() {
+            let _ = run_cmd(
+                "ip",
+                &[
+                    "-6", "route", "replace", "default", "dev", &iface, "table", &table,
+                ],
+            )
+            .await;
+        }
+
+        let nat_check = masquerade_args("-C", client_range, &iface);
+        if run_iptables("iptables", &nat_check).await.is_err() {
+            let nat_add = masquerade_args("-A", client_range, &iface);
+            let _ = run_iptables("iptables", &nat_add).await;
+        }
+        let _ = ensure_rule_top(
+            "iptables",
+            "FORWARD",
+            &["-i", &cfg.wg_interface, "-o", &iface, "-j", "ACCEPT"],
+        )
+        .await;
+        let _ = ensure_rule_top(
+            "iptables",
+            "FORWARD",
+            &[
+                "-i",
+                &iface,
+                "-o",
+                &cfg.wg_interface,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT",
+            ],
+        )
+        .await;
+
+        if let Some(v6_net) = client_v6_net
+            && trunk.local_ipv6.is_some()
+            && cmd_exists("ip6tables")
+        {
+            let nat6_check = masquerade_args("-C", v6_net, &iface);
+            if run_iptables("ip6tables", &nat6_check).await.is_err() {
+                let nat6_add = masquerade_args("-A", v6_net, &iface);
+                let _ = run_iptables("ip6tables", &nat6_add).await;
+            }
+            let _ = ensure_rule_top(
+                "ip6tables",
+                "FORWARD",
+                &["-i", &cfg.wg_interface, "-o", &iface, "-j", "ACCEPT"],
+            )
+            .await;
+            let _ = ensure_rule_top(
+                "ip6tables",
+                "FORWARD",
+                &[
+                    "-i",
+                    &iface,
+                    "-o",
+                    &cfg.wg_interface,
+                    "-m",
+                    "conntrack",
+                    "--ctstate",
+                    "RELATED,ESTABLISHED",
+                    "-j",
+                    "ACCEPT",
+                ],
+            )
+            .await;
+        }
+
+        active_tables.insert(trunk.exit_server_id);
+    }
+
+    for peer in peers {
+        let Some(exit_id) = peer.exit_server_id else {
+            continue;
+        };
+        if !active_tables.contains(&exit_id) {
+            continue;
+        }
+        let table = trunk_routing_table(exit_id).to_string();
+        if let Some(ref allowed) = peer.peer_allowed_ips {
+            for item in allowed.split(',') {
+                if parse_ipv4_cidr(item).is_some_and(|(_, p)| p == 32) {
+                    let _ = run_cmd("ip", &["rule", "del", "from", item]).await;
+                    let _ = run_cmd(
+                        "ip",
+                        &["rule", "add", "from", item, "lookup", &table, "pref", "1000"],
+                    )
+                    .await;
+                } else if parse_ipv6_cidr(item).is_some_and(|(_, p)| p == 128) {
+                    let _ = run_cmd("ip", &["-6", "rule", "del", "from", item]).await;
+                    let _ = run_cmd(
+                        "ip",
+                        &[
+                            "-6", "rule", "add", "from", item, "lookup", &table, "pref", "1000",
+                        ],
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,5 +1755,17 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t(none)\t(none)\t10.8.0.3/32\t0\t0\
                 "/proc/self/fd/0",
             ]
         );
+    }
+
+    #[test]
+    fn entry_trunk_naming_and_table_mapping_are_valid_and_deterministic() {
+        assert_eq!(trunk_iface_name(42), "wgt42");
+        assert!(validate_interface_name(&trunk_iface_name(42)).is_ok());
+        assert_eq!(trunk_routing_table(42), 1042);
+        assert!(valid_trunk_endpoint("exit.elektrine.com:51820"));
+        assert!(valid_trunk_endpoint("198.51.100.10:51820"));
+        assert!(!valid_trunk_endpoint("-bad:51820"));
+        assert!(!valid_trunk_endpoint("exit.elektrine.com"));
+        assert!(!valid_trunk_endpoint("exit.elektrine.com:0"));
     }
 }
