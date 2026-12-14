@@ -311,14 +311,14 @@ pub async fn ensure_interface(
     }
     if !valid_ipv4_cidr(range) {
         return Err(format!(
-            "refusing invalid IPv4 CIDR from control plane: {range}"
+            "refusing invalid IPv4 CIDR from origin: {range}"
         ));
     }
     let clean_v6_range = ipv6_range.filter(|v6| {
         if valid_ipv6_cidr(v6) {
             true
         } else {
-            eprintln!("WARN: ignoring invalid IPv6 CIDR from control plane");
+            eprintln!("WARN: ignoring invalid IPv6 CIDR from origin");
             false
         }
     });
@@ -924,16 +924,35 @@ async fn enable_forwarding_and_nat(
     }
 
     // Enable kernel forwarding ONLY after all DROP/isolation/NAT rules are in place.
-    run_cmd("sysctl", &["-q", "-w", "net.ipv4.ip_forward=1"])
+    // Skip the sysctl write when already enabled via /etc/sysctl.d so systemd
+    // ProtectKernelTunables=yes stays compatible with read-only /proc/sys.
+    ensure_sysctl_enabled("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward")
         .await
         .map_err(|err| format!("failed to enable net.ipv4.ip_forward: {err}"))?;
     if node_addr6.is_some() {
-        run_cmd("sysctl", &["-q", "-w", "net.ipv6.conf.all.forwarding=1"])
-            .await
-            .map_err(|err| format!("failed to enable net.ipv6.conf.all.forwarding: {err}"))?;
+        ensure_sysctl_enabled(
+            "/proc/sys/net/ipv6/conf/all/forwarding",
+            "net.ipv6.conf.all.forwarding",
+        )
+        .await
+        .map_err(|err| format!("failed to enable net.ipv6.conf.all.forwarding: {err}"))?;
     }
 
     Ok(())
+}
+
+fn sysctl_flag_enabled(proc_path: &str) -> bool {
+    std::fs::read_to_string(proc_path)
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
+
+async fn ensure_sysctl_enabled(proc_path: &str, key: &str) -> Result<(), String> {
+    if sysctl_flag_enabled(proc_path) {
+        return Ok(());
+    }
+    let assignment = format!("{key}=1");
+    run_cmd("sysctl", &["-q", "-w", &assignment]).await
 }
 
 fn build_wg_set_peer_args(
@@ -1345,6 +1364,23 @@ async fn ensure_rule_top(bin: &str, chain: &str, spec: &[&str]) -> Result<(), St
     Ok(())
 }
 
+async fn ensure_rule_append(bin: &str, chain: &str, spec: &[&str]) -> Result<(), String> {
+    let mut check = Vec::with_capacity(2 + spec.len());
+    check.push("-C");
+    check.push(chain);
+    check.extend_from_slice(spec);
+    if run_iptables(bin, &check).await.is_err() {
+        let mut append = Vec::with_capacity(2 + spec.len());
+        append.push("-A");
+        append.push(chain);
+        append.extend_from_slice(spec);
+        run_iptables(bin, &append)
+            .await
+            .map_err(|err| format!("failed to install {bin} {chain} rule: {err}"))?;
+    }
+    Ok(())
+}
+
 pub fn trunk_iface_name(exit_server_id: u64) -> String {
     format!("wgt{exit_server_id}")
 }
@@ -1353,18 +1389,137 @@ pub fn trunk_routing_table(exit_server_id: u64) -> u32 {
     1000 + (exit_server_id % 20_000) as u32
 }
 
+fn is_forbidden_trunk_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            a == 0
+                || a == 10
+                || (a == 100 && (64..=127).contains(&b))
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 168)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 224
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_trunk_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xffc0) == 0xfec0
+        }
+    }
+}
+
 pub fn valid_trunk_endpoint(endpoint: &str) -> bool {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains(char::is_whitespace) {
         return false;
     }
-    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+    let Some((raw_host, port_str)) = trimmed.rsplit_once(':') else {
         return false;
     };
-    if host.is_empty() {
+    if !port_str.parse::<u16>().is_ok_and(|p| p > 0) {
         return false;
     }
-    port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".lan")
+        || host.ends_with(".localdomain")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !is_forbidden_trunk_ip(ip);
+    }
+    // Hostname characters only (no flags/control chars).
+    host.len() <= 253
+        && host.contains('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+pub fn valid_trunk_local_ipv4(cidr: &str) -> bool {
+    let Some((ip_s, pfx_s)) = cidr.trim().split_once('/') else {
+        return false;
+    };
+    let Ok(ip) = ip_s.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let Ok(pfx) = pfx_s.parse::<u8>() else {
+        return false;
+    };
+    if !(30..=32).contains(&pfx) {
+        return false;
+    }
+    let o = ip.octets();
+    // Allow strictly private / CGNAT point-to-point trunk ranges, excluding
+    // 100.64.0.0/16 (Elektrine wg-mesh control plane) and 127.0.0.0/8.
+    let is_rfc1918 = o[0] == 10
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168);
+    let is_non_mesh_cgnat = o[0] == 100 && (64..=127).contains(&o[1]) && o[1] != 64;
+    is_rfc1918 || is_non_mesh_cgnat
+}
+
+pub fn valid_trunk_local_ipv6(cidr: &str) -> bool {
+    let Some((ip_s, pfx_s)) = cidr.trim().split_once('/') else {
+        return false;
+    };
+    let Ok(ip) = ip_s.parse::<Ipv6Addr>() else {
+        return false;
+    };
+    let Ok(pfx) = pfx_s.parse::<u8>() else {
+        return false;
+    };
+    let seg0 = ip.segments()[0];
+    // Restrict IPv6 trunk addresses to ULA fc00::/7 point-to-point (/126../128).
+    (126..=128).contains(&pfx) && (seg0 & 0xfe00) == 0xfc00
+}
+
+async fn resolve_safe_trunk_endpoint(endpoint: &str) -> Option<String> {
+    if !valid_trunk_endpoint(endpoint) {
+        return None;
+    }
+    let trimmed = endpoint.trim();
+    let (raw_host, port_str) = trimmed.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_forbidden_trunk_ip(ip) {
+            return None;
+        }
+        return Some(std::net::SocketAddr::new(ip, port).to_string());
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .ok()?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| is_forbidden_trunk_ip(a.ip())) {
+        return None;
+    }
+    Some(addrs[0].to_string())
 }
 
 /// Reconciles WireGuard exit trunks (`wgt<exit_id>`) and per-client policy
@@ -1385,7 +1540,7 @@ pub async fn sync_entry_trunks(
         let iface = trunk_iface_name(trunk.exit_server_id);
         if validate_interface_name(&iface).is_err()
             || !valid_wg_key(&trunk.public_key)
-            || !valid_ipv4_cidr(&trunk.local_ip)
+            || !valid_trunk_local_ipv4(&trunk.local_ip)
             || !valid_trunk_endpoint(&trunk.endpoint)
         {
             eprintln!(
@@ -1394,6 +1549,13 @@ pub async fn sync_entry_trunks(
             );
             continue;
         }
+        let Some(resolved_endpoint) = resolve_safe_trunk_endpoint(&trunk.endpoint).await else {
+            eprintln!(
+                "WARN: skipping exit trunk for exit_server_id={} (DNS/IP SSRF rejected)",
+                trunk.exit_server_id
+            );
+            continue;
+        };
 
         let _ = run_cmd("ip", &["link", "add", "dev", &iface, "type", "wireguard"]).await;
         let Ok(priv_fd) = SecretFd::new("maid-wg-trunk-priv", &priv_secret) else {
@@ -1410,7 +1572,7 @@ pub async fn sync_entry_trunks(
                 "peer",
                 &trunk.public_key,
                 "endpoint",
-                &trunk.endpoint,
+                &resolved_endpoint,
                 "allowed-ips",
                 "0.0.0.0/0,::/0",
                 "persistent-keepalive",
@@ -1425,12 +1587,22 @@ pub async fn sync_entry_trunks(
             continue;
         }
 
-        let _ = run_cmd("ip", &["address", "replace", &trunk.local_ip, "dev", &iface]).await;
-        if let Some(ref v6) = trunk.local_ipv6
-            && valid_ipv6_cidr(v6)
-        {
-            let _ = run_cmd("ip", &["-6", "address", "replace", v6, "dev", &iface]).await;
-        }
+        let _ = run_cmd(
+            "ip",
+            &["address", "replace", &trunk.local_ip, "dev", &iface, "noprefixroute"],
+        )
+        .await;
+        let has_valid_v6 = match trunk.local_ipv6.as_deref() {
+            Some(v6) if valid_trunk_local_ipv6(v6) => {
+                let _ = run_cmd(
+                    "ip",
+                    &["-6", "address", "replace", v6, "dev", &iface, "noprefixroute"],
+                )
+                .await;
+                true
+            }
+            _ => false,
+        };
         if let Err(err) = run_cmd("ip", &["link", "set", "up", "dev", &iface]).await {
             eprintln!("WARN: failed to bring up trunk {iface}: {err}");
             continue;
@@ -1442,7 +1614,7 @@ pub async fn sync_entry_trunks(
             &["route", "replace", "default", "dev", &iface, "table", &table],
         )
         .await;
-        if trunk.local_ipv6.is_some() {
+        if has_valid_v6 {
             let _ = run_cmd(
                 "ip",
                 &[
@@ -1457,13 +1629,15 @@ pub async fn sync_entry_trunks(
             let nat_add = masquerade_args("-A", client_range, &iface);
             let _ = run_iptables("iptables", &nat_add).await;
         }
-        let _ = ensure_rule_top(
+        // Append trunk FORWARD rules *after* BLOCKED_IPV4_CIDRS / BLOCKED_IPV6_CIDRS
+        // drops so trunked client traffic can never bypass RFC1918/metadata blocks.
+        let _ = ensure_rule_append(
             "iptables",
             "FORWARD",
             &["-i", &cfg.wg_interface, "-o", &iface, "-j", "ACCEPT"],
         )
         .await;
-        let _ = ensure_rule_top(
+        let _ = ensure_rule_append(
             "iptables",
             "FORWARD",
             &[
@@ -1482,7 +1656,7 @@ pub async fn sync_entry_trunks(
         .await;
 
         if let Some(v6_net) = client_v6_net
-            && trunk.local_ipv6.is_some()
+            && has_valid_v6
             && cmd_exists("ip6tables")
         {
             let nat6_check = masquerade_args("-C", v6_net, &iface);
@@ -1490,13 +1664,13 @@ pub async fn sync_entry_trunks(
                 let nat6_add = masquerade_args("-A", v6_net, &iface);
                 let _ = run_iptables("ip6tables", &nat6_add).await;
             }
-            let _ = ensure_rule_top(
+            let _ = ensure_rule_append(
                 "ip6tables",
                 "FORWARD",
                 &["-i", &cfg.wg_interface, "-o", &iface, "-j", "ACCEPT"],
             )
             .await;
-            let _ = ensure_rule_top(
+            let _ = ensure_rule_append(
                 "ip6tables",
                 "FORWARD",
                 &[
@@ -1518,6 +1692,25 @@ pub async fn sync_entry_trunks(
         active_tables.insert(trunk.exit_server_id);
     }
 
+    // Prune stale `wgt*` trunk interfaces no longer present in `active_tables`.
+    if let Ok(out) = Command::new("ip").args(["-o", "link", "show"]).output().await
+        && out.status.success()
+    {
+        let link_out = String::from_utf8_lossy(&out.stdout);
+        for line in link_out.lines() {
+            let Some(raw_name) = line.split(':').nth(1) else {
+                continue;
+            };
+            let name = raw_name.trim().split('@').next().unwrap_or("");
+            if let Some(id_str) = name.strip_prefix("wgt")
+                && let Ok(exit_id) = id_str.parse::<u64>()
+                && !active_tables.contains(&exit_id)
+            {
+                let _ = run_cmd("ip", &["link", "del", "dev", name]).await;
+            }
+        }
+    }
+
     for peer in peers {
         let Some(exit_id) = peer.exit_server_id else {
             continue;
@@ -1527,6 +1720,15 @@ pub async fn sync_entry_trunks(
         }
         let table = trunk_routing_table(exit_id).to_string();
         if let Some(ref allowed) = peer.peer_allowed_ips {
+            // Strictly enforce that every routed peer IP lies inside the configured
+            // WireGuard client subnet(s) so the control plane can never inject a
+            // policy route (`ip rule from <host_ip>/32`) hijacking host traffic.
+            if !valid_peer_allowed_ips_for_ranges(allowed, client_range, client_v6_net) {
+                eprintln!(
+                    "WARN: refusing trunk policy route for out-of-range peer_allowed_ips={allowed}"
+                );
+                continue;
+            }
             for item in allowed.split(',') {
                 if parse_ipv4_cidr(item).is_some_and(|(_, p)| p == 32) {
                     let _ = run_cmd("ip", &["rule", "del", "from", item]).await;
@@ -1767,5 +1969,23 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t(none)\t(none)\t10.8.0.3/32\t0\t0\
         assert!(!valid_trunk_endpoint("-bad:51820"));
         assert!(!valid_trunk_endpoint("exit.elektrine.com"));
         assert!(!valid_trunk_endpoint("exit.elektrine.com:0"));
+    }
+
+    #[test]
+    fn sysctl_flag_enabled_reads_preconfigured_flag_without_writing() {
+        let dir = std::env::temp_dir().join(format!("maid-sysctl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let enabled = dir.join("ip_forward_1");
+        let disabled = dir.join("ip_forward_0");
+        std::fs::write(&enabled, "1\n").unwrap();
+        std::fs::write(&disabled, "0\n").unwrap();
+
+        assert!(sysctl_flag_enabled(enabled.to_str().unwrap()));
+        assert!(!sysctl_flag_enabled(disabled.to_str().unwrap()));
+        assert!(!sysctl_flag_enabled(dir.join("missing").to_str().unwrap()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

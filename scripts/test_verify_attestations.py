@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -274,7 +275,7 @@ def _build_signed_checkpoint(
     log_sig = _sign_ed25519(log_priv, body.encode(), tmpdir)
     log_line = f"\u2014 {origin} {base64.b64encode(log_kid + log_sig).decode()}"
 
-    ts = 1_760_000_000
+    ts = int(time.time()) - 60
     wit_kid = va.c2sp_key_ids(wit_name, wit_pub)[0]
     cosig_msg = f"cosignature/v1\ntime {ts}\n{body}".encode()
     wit_sig = _sign_ed25519(wit_priv, cosig_msg, tmpdir)
@@ -544,7 +545,7 @@ class VerifyAttestationsTests(unittest.TestCase):
             log_sig = _sign_ed25519(log_priv, body.encode(), tmp)
             log_line = f"\u2014 {origin} {base64.b64encode(log_kid + log_sig).decode()}"
 
-            ts = 1_760_000_000
+            ts = int(time.time()) - 60
             wit_name = "witness-bg.elektrine.com"
             wit_kid = va.c2sp_key_ids(wit_name, wit_pub)[0]
             cosig_msg = f"cosignature/v1\ntime {ts}\n{body}".encode()

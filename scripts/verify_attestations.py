@@ -32,7 +32,7 @@ ARK_FINGERPRINTS = {
 MIN_TCB_SPL_FLOORS = {
     "Milan": {"bl_spl": 4, "tee_spl": 0, "snp_spl": 24, "ucode_spl": 213},
     "Genoa": {"bl_spl": 10, "tee_spl": 0, "snp_spl": 24, "ucode_spl": 84},
-    "Turin": {"bl_spl": 4, "tee_spl": 0, "snp_spl": 4, "ucode_spl": 16},
+    "Turin": {"fmc_spl": 0, "bl_spl": 4, "tee_spl": 0, "snp_spl": 4, "ucode_spl": 16},
 }
 
 # AMD VCEK custom X.509 extension OIDs (1.3.6.1.4.1.3704.1.*)
@@ -40,6 +40,7 @@ OID_BL_SPL = "1.3.6.1.4.1.3704.1.3.1"
 OID_TEE_SPL = "1.3.6.1.4.1.3704.1.3.2"
 OID_SNP_SPL = "1.3.6.1.4.1.3704.1.3.3"
 OID_UCODE_SPL = "1.3.6.1.4.1.3704.1.3.8"
+OID_FMC_SPL = "1.3.6.1.4.1.3704.1.3.9"
 OID_HWID = "1.3.6.1.4.1.3704.1.4"
 
 # Pinned Elektrine KT log & witness keys (from apps/elektrine/priv/security/signing_keys.json)
@@ -421,27 +422,37 @@ def verify_checkpoint_signatures(
 
     verified_witnesses: list[str] = []
     if witness_pubkeys:
-        seen: set[str] = set()
+        now_sec = int(time.time())
+        max_future_drift = 86_400
+        max_past_age = 365 * 86_400
+        seen_names: set[str] = set()
+        seen_keys: set[bytes] = set()
         for sig in checkpoint["signatures"]:
             name = sig["name"]
-            if name in seen or name not in witness_pubkeys:
+            if name in seen_names or name not in witness_pubkeys:
                 continue
             wpk = witness_pubkeys[name]
+            if wpk in seen_keys:
+                continue
             if sig["key_id"] not in c2sp_key_ids(name, wpk):
                 continue
-            if sig["timestamp"] is not None:
-                ts = sig["timestamp"]
-                cosig_msg = (
-                    f"cosignature/v1\ntime {ts}\n".encode("utf-8") + checkpoint["body_bytes"]
-                )
-                legacy_msg = checkpoint["body_bytes"] + struct.pack(">Q", ts)
-                ok = verify_ed25519_signature(wpk, cosig_msg, sig["signature"]) or (
-                    verify_ed25519_signature(wpk, legacy_msg, sig["signature"])
-                )
-            else:
-                ok = verify_ed25519_signature(wpk, checkpoint["body_bytes"], sig["signature"])
+            if sig["timestamp"] is None:
+                # Reject timestamp-less witness cosignatures to enforce freshness
+                # and C2SP cosignature/v1 separation.
+                continue
+            ts = sig["timestamp"]
+            if ts > now_sec + max_future_drift or ts < now_sec - max_past_age:
+                continue
+            cosig_msg = (
+                f"cosignature/v1\ntime {ts}\n".encode("utf-8") + checkpoint["body_bytes"]
+            )
+            legacy_msg = checkpoint["body_bytes"] + struct.pack(">Q", ts)
+            ok = verify_ed25519_signature(wpk, cosig_msg, sig["signature"]) or (
+                verify_ed25519_signature(wpk, legacy_msg, sig["signature"])
+            )
             if ok:
-                seen.add(name)
+                seen_names.add(name)
+                seen_keys.add(wpk)
                 verified_witnesses.append(name)
 
     if len(verified_witnesses) < witness_quorum:
@@ -723,6 +734,13 @@ def extract_x509_extensions(cert_der: bytes) -> dict[str, bytes]:
     return exts
 
 
+def decode_tcb_for_gen(tcb_bytes: bytes, generation: str) -> tuple[int | None, int, int, int, int]:
+    """Decode an 8-byte SEV-SNP TCB field into (fmc_spl, bl_spl, tee_spl, snp_spl, ucode_spl)."""
+    if generation == "Turin":
+        return (tcb_bytes[0], tcb_bytes[1], tcb_bytes[2], tcb_bytes[3], tcb_bytes[7])
+    return (None, tcb_bytes[0], tcb_bytes[1], tcb_bytes[6], tcb_bytes[7])
+
+
 def verify_vcek_extensions(
     vcek_der: bytes,
     chip_id: bytes,
@@ -730,18 +748,30 @@ def verify_vcek_extensions(
     tee_spl: int,
     snp_spl: int,
     ucode_spl: int,
+    *,
+    generation: str = "Milan",
+    fmc_spl: int | None = None,
 ) -> None:
     exts = extract_x509_extensions(vcek_der)
     hwid = exts.get(OID_HWID)
-    if hwid is None or len(hwid) != 64 or not hmac.compare_digest(hwid, chip_id):
+    if generation == "Turin" and chip_id[8:] != b"\x00" * 56:
+        raise ValueError("Turin SEV-SNP report chip_id has non-zero trailing bytes")
+    expected_hwid = chip_id[:8] if generation == "Turin" else chip_id
+    if hwid is None or len(hwid) != len(expected_hwid) or not hmac.compare_digest(hwid, expected_hwid):
         raise ValueError("VCEK hwID extension missing or disagrees with report chip_id")
 
-    for oid, expected, name in (
+    checks = [
         (OID_BL_SPL, bl_spl, "blSPL"),
         (OID_TEE_SPL, tee_spl, "teeSPL"),
         (OID_SNP_SPL, snp_spl, "snpSPL"),
         (OID_UCODE_SPL, ucode_spl, "ucodeSPL"),
-    ):
+    ]
+    if generation == "Turin":
+        if fmc_spl is None:
+            raise ValueError("Turin VCEK verification requires fmcSPL")
+        checks.insert(0, (OID_FMC_SPL, fmc_spl, "fmcSPL"))
+
+    for oid, expected, name in checks:
         raw_ext = exts.get(oid)
         if raw_ext is None:
             raise ValueError(f"VCEK missing {name} extension ({oid})")
@@ -851,7 +881,7 @@ def compute_expected_report_data_candidates(
                 + b"\x00"
                 + agent_sha.encode("utf-8")
             )
-            return [(hashlib.sha512(preimage).digest(), "v2"), v1]
+            return [(hashlib.sha512(preimage).digest(), "v2")]
         return [v1]
 
     if kind == "mta_relay":
@@ -885,7 +915,7 @@ def compute_expected_report_data_candidates(
                 + b"\x00"
                 + boot_id.encode("utf-8")
             )
-            return [(hashlib.sha512(preimage).digest(), "v2"), v1]
+            return [(hashlib.sha512(preimage).digest(), "v2")]
         return [v1]
 
     if kind == "mta_outbound_relay":
@@ -926,7 +956,7 @@ def compute_expected_report_data_candidates(
                 + b"\x00"
                 + seal_key_sha.lower().encode("utf-8")
             )
-            return [(hashlib.sha512(preimage).digest(), "v2"), v1]
+            return [(hashlib.sha512(preimage).digest(), "v2")]
         return [v1]
 
     if kind == "edge_node":
@@ -941,7 +971,7 @@ def compute_expected_report_data_candidates(
         ).strip().lower()
         if not site_name or not boot_id:
             raise ValueError("edge_node REPORT_DATA requires site_name and boot_id")
-        if rd_ver == 3 or (rd_ver != 2 and re.fullmatch(r"[0-9a-f]{64}", tls_spki)):
+        if rd_ver == 3 or re.fullmatch(r"[0-9a-f]{64}", tls_spki):
             if not re.fullmatch(r"[0-9a-f]{64}", tls_spki):
                 raise ValueError("edge_node v3 REPORT_DATA requires 64-hex tls_spki_sha256")
             preimage = (
@@ -994,17 +1024,26 @@ def enforce_tcb_spl_floors(
     snp_spl: int,
     ucode_spl: int,
     custom_floors: dict[str, dict[str, int]] | None = None,
+    *,
+    fmc_spl: int | None = None,
 ) -> None:
     floors_map = custom_floors if custom_floors is not None else MIN_TCB_SPL_FLOORS
     floor = floors_map.get(gen)
     if floor is None:
         raise ValueError(f"no minimum TCB SPL floor configured for generation {gen!r}")
-    checks = (
+    checks = [
         ("bl_spl", bl_spl, floor.get("bl_spl", 0)),
         ("tee_spl", tee_spl, floor.get("tee_spl", 0)),
         ("snp_spl", snp_spl, floor.get("snp_spl", 0)),
         ("ucode_spl", ucode_spl, floor.get("ucode_spl", 0)),
-    )
+    ]
+    if "fmc_spl" in floor:
+        min_fmc = floor["fmc_spl"]
+        if fmc_spl is None:
+            if min_fmc > 0:
+                raise ValueError(f"SEV-SNP {gen} TCB missing fmc_spl for floor check")
+        else:
+            checks.insert(0, ("fmc_spl", fmc_spl, min_fmc))
     for name, actual, minimum in checks:
         if actual < minimum:
             raise ValueError(
@@ -1092,8 +1131,8 @@ def verify_sev_snp_report(
         tried = "/".join(lbl for _, lbl in candidates)
         raise ValueError(f"REPORT_DATA mismatch ({tried})")
     rd_label = matched_label
-    if require_report_data_v2 and kind == "maid_node" and rd_label != "v2":
-        raise ValueError("Maid SEV-SNP entry does not use v2 key-bound REPORT_DATA")
+    if require_report_data_v2 and kind in ("maid_node", "mta_relay", "mta_outbound_relay") and rd_label != "v2":
+        raise ValueError(f"{kind} SEV-SNP entry does not use v2 key-bound REPORT_DATA")
 
     measurement = raw[0x90:0xC0].hex()
     if logged_measurement and measurement != logged_measurement.lower():
@@ -1108,10 +1147,11 @@ def verify_sev_snp_report(
     else:
         meas_status = "measurement=unpinned(self-reported)"
 
-    bl_spl = raw[0x180]
-    tee_spl = raw[0x181]
-    snp_spl = raw[0x186]
-    ucode_spl = raw[0x187]
+    gen = generation or "Milan"
+    if gen not in ARK_FINGERPRINTS:
+        raise ValueError(f"unknown AMD generation {gen!r}")
+
+    fmc_spl, bl_spl, tee_spl, snp_spl, ucode_spl = decode_tcb_for_gen(raw[0x180:0x188], gen)
     chip_id = raw[0x1A0:0x1E0]
     if chip_id == b"\x00" * 64:
         raise ValueError("zero chip_id in SEV-SNP report")
@@ -1121,33 +1161,47 @@ def verify_sev_snp_report(
         if manifest["sev_snp_chip_id_fp"].lower() != expected_fp:
             raise ValueError("SEV-SNP chip_id fingerprint disagrees with manifest")
 
-    gen = generation or "Milan"
-    if gen not in ARK_FINGERPRINTS:
-        raise ValueError(f"unknown AMD generation {gen!r}")
-
     committed_tcb = raw[0x1E0:0x1E8]
     has_committed = committed_tcb != b"\x00" * 8
     if has_committed:
+        c_fmc, c_bl, c_tee, c_snp, c_ucode = decode_tcb_for_gen(committed_tcb, gen)
         enforce_tcb_spl_floors(
             gen,
-            committed_tcb[0],
-            committed_tcb[1],
-            committed_tcb[6],
-            committed_tcb[7],
+            c_bl,
+            c_tee,
+            c_snp,
+            c_ucode,
             custom_floors=min_tcb_floors,
+            fmc_spl=c_fmc,
         )
 
     # SEV-SNP ABI: LAUNCH_TCB is at offset 0x1F0..0x1F8 (8 bytes).
     launch_tcb = raw[0x1F0:0x1F8]
     has_launch = launch_tcb != b"\x00" * 8
     if has_launch:
+        l_fmc, l_bl, l_tee, l_snp, l_ucode = decode_tcb_for_gen(launch_tcb, gen)
         enforce_tcb_spl_floors(
             gen,
-            launch_tcb[0],
-            launch_tcb[1],
-            launch_tcb[6],
-            launch_tcb[7],
+            l_bl,
+            l_tee,
+            l_snp,
+            l_ucode,
             custom_floors=min_tcb_floors,
+            fmc_spl=l_fmc,
+        )
+
+    # SEV-SNP ABI: CURRENT_TCB is at offset 0x38..0x40 (8 bytes).
+    current_tcb = raw[0x38:0x40]
+    if current_tcb != b"\x00" * 8:
+        cur_fmc, cur_bl, cur_tee, cur_snp, cur_ucode = decode_tcb_for_gen(current_tcb, gen)
+        enforce_tcb_spl_floors(
+            gen,
+            cur_bl,
+            cur_tee,
+            cur_snp,
+            cur_ucode,
+            custom_floors=min_tcb_floors,
+            fmc_spl=cur_fmc,
         )
 
     # Match server-side `Elektrine.Security.SevSnp` & `sev_snp_browser_verify.js`:
@@ -1170,7 +1224,13 @@ def verify_sev_snp_report(
             "Milan": {**MIN_TCB_SPL_FLOORS["Milan"], "snp_spl": 23},
         }
     enforce_tcb_spl_floors(
-        gen, bl_spl, tee_spl, snp_spl, ucode_spl, custom_floors=reported_floors
+        gen,
+        bl_spl,
+        tee_spl,
+        snp_spl,
+        ucode_spl,
+        custom_floors=reported_floors,
+        fmc_spl=fmc_spl,
     )
 
     if skip_kds:
@@ -1197,10 +1257,18 @@ def verify_sev_snp_report(
         kds_cache[gen] = (ark_pem, ask_pem)
 
     ark_pem, ask_pem = kds_cache[gen]
-    vcek_url = (
-        f"{KDS_BASE_URL}/{urllib.parse.quote(gen)}/{chip_id.hex()}"
-        f"?blSPL={bl_spl:02d}&teeSPL={tee_spl:02d}&snpSPL={snp_spl:02d}&ucodeSPL={ucode_spl:02d}"
-    )
+    kds_hwid = chip_id[:8].hex() if gen == "Turin" else chip_id.hex()
+    if gen == "Turin":
+        vcek_url = (
+            f"{KDS_BASE_URL}/{urllib.parse.quote(gen)}/{kds_hwid}"
+            f"?fmcSPL={fmc_spl:02d}&blSPL={bl_spl:02d}&teeSPL={tee_spl:02d}"
+            f"&snpSPL={snp_spl:02d}&ucodeSPL={ucode_spl:02d}"
+        )
+    else:
+        vcek_url = (
+            f"{KDS_BASE_URL}/{urllib.parse.quote(gen)}/{kds_hwid}"
+            f"?blSPL={bl_spl:02d}&teeSPL={tee_spl:02d}&snpSPL={snp_spl:02d}&ucodeSPL={ucode_spl:02d}"
+        )
     if vcek_url not in kds_cache:
         vcek_raw = fetch_bytes(vcek_url)
         if b"-----BEGIN CERTIFICATE-----" in vcek_raw:
@@ -1214,7 +1282,16 @@ def verify_sev_snp_report(
         kds_cache[vcek_url] = (vcek_pem, vcek_der)
     vcek_pem, vcek_der = kds_cache[vcek_url]
 
-    verify_vcek_extensions(vcek_der, chip_id, bl_spl, tee_spl, snp_spl, ucode_spl)
+    verify_vcek_extensions(
+        vcek_der,
+        chip_id,
+        bl_spl,
+        tee_spl,
+        snp_spl,
+        ucode_spl,
+        generation=gen,
+        fmc_spl=fmc_spl,
+    )
 
     signed_body = raw[:SEV_SIGNED_BODY_BYTES]
     sig_der = encode_ecdsa_p384_der(raw[672:744], raw[744:816])
@@ -1330,8 +1407,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--witness-quorum",
         type=int,
-        default=0,
-        help="Minimum number of verified witness cosignatures required on the checkpoint.",
+        default=1,
+        help="Minimum number of verified witness cosignatures required on the checkpoint (default: 1).",
     )
     parser.add_argument(
         "--expected-measurement",

@@ -224,7 +224,7 @@ async fn ensure_key_registered(
     let att = identity.build_signed_payload(keys, &cfg.state_dir);
     match client.register_key(creds, keys.wg_public_b64(), &att).await {
         Ok(()) => {
-            eprintln!("INFO: ephemeral WireGuard boot key registered with control plane");
+            eprintln!("INFO: ephemeral WireGuard boot key registered with origin");
             state.key_registered = true;
             state.next_key_retry_at = None;
             state.key_retry_backoff_secs = 2;
@@ -380,7 +380,9 @@ async fn sync_peers(
     )
     .await;
 
-    if cfg.is_entry_mode() || resp.node_mode.as_deref() == Some("entry") {
+    // Never allow a remote control-plane response to flip a dedicated `maid_exit`
+    // node into `entry` mode and divert client traffic into arbitrary `wgt*` tunnels.
+    if cfg.is_entry_mode() {
         sync_entry_trunks(
             cfg,
             keys,
