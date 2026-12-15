@@ -486,6 +486,13 @@ async fn enable_forwarding_and_nat(
         .await?;
     }
 
+    // Explicitly block client-to-client lateral forwarding on wg0 and install
+    // trailing catch-all FORWARD DROP for wg0.
+    install_wg_forward_isolation("iptables", &cfg.wg_interface).await?;
+    if cfg.is_entry_mode() {
+        install_entry_trunk_isolation("iptables").await?;
+    }
+
     flush_iptables_rule(
         "iptables",
         &["-D", "INPUT", "-i", &cfg.wg_interface, "-j", "DROP"],
@@ -610,6 +617,37 @@ async fn enable_forwarding_and_nat(
         )
         .await;
     }
+    // Keep client-to-client isolation rule above all other FORWARD rules.
+    flush_iptables_rule(
+        "iptables",
+        &[
+            "-D",
+            "FORWARD",
+            "-i",
+            &cfg.wg_interface,
+            "-o",
+            &cfg.wg_interface,
+            "-j",
+            "DROP",
+        ],
+    )
+    .await;
+    run_iptables(
+        "iptables",
+        &[
+            "-I",
+            "FORWARD",
+            "1",
+            "-i",
+            &cfg.wg_interface,
+            "-o",
+            &cfg.wg_interface,
+            "-j",
+            "DROP",
+        ],
+    )
+    .await
+    .map_err(|err| format!("failed to install IPv4 wg0->wg0 FORWARD DROP: {err}"))?;
 
     run_iptables(
         "iptables",
@@ -726,7 +764,7 @@ async fn enable_forwarding_and_nat(
         };
         let valid_egress6 =
             egress6.filter(|e| validate_interface_name(e).is_ok() && e != &cfg.wg_interface);
-        if let (Some(v6_net), Some(egress6)) = (v6_net, valid_egress6) {
+        if let Some(ref egress6) = valid_egress6 {
             if cfg.is_entry_mode() {
                 flush_iptables_rule(
                     "ip6tables",
@@ -736,7 +774,7 @@ async fn enable_forwarding_and_nat(
                         "-i",
                         &cfg.wg_interface,
                         "-o",
-                        &egress6,
+                        egress6,
                         "-j",
                         "ACCEPT",
                     ],
@@ -745,13 +783,13 @@ async fn enable_forwarding_and_nat(
                 ensure_rule_top(
                     "ip6tables",
                     "FORWARD",
-                    &["-i", &cfg.wg_interface, "-o", &egress6, "-j", "DROP"],
+                    &["-i", &cfg.wg_interface, "-o", egress6, "-j", "DROP"],
                 )
                 .await?;
-            } else {
-                let nat_check = masquerade_args("-C", v6_net, &egress6);
+            } else if let Some(v6_net) = v6_net {
+                let nat_check = masquerade_args("-C", v6_net, egress6);
                 if run_iptables("ip6tables", &nat_check).await.is_err() {
-                    let nat_add = masquerade_args("-A", v6_net, &egress6);
+                    let nat_add = masquerade_args("-A", v6_net, egress6);
                     run_iptables("ip6tables", &nat_add).await.map_err(|err| {
                         format!("failed to add IPv6 NAT MASQUERADE for {v6_net} via {egress6}: {err}")
                     })?;
@@ -760,7 +798,7 @@ async fn enable_forwarding_and_nat(
                 ensure_rule_top(
                     "ip6tables",
                     "FORWARD",
-                    &["-i", &cfg.wg_interface, "-o", &egress6, "-j", "ACCEPT"],
+                    &["-i", &cfg.wg_interface, "-o", egress6, "-j", "ACCEPT"],
                 )
                 .await?;
                 ensure_rule_top(
@@ -768,7 +806,7 @@ async fn enable_forwarding_and_nat(
                     "FORWARD",
                     &[
                         "-i",
-                        &egress6,
+                        egress6,
                         "-o",
                         &cfg.wg_interface,
                         "-m",
@@ -781,6 +819,13 @@ async fn enable_forwarding_and_nat(
                 )
                 .await?;
             }
+        }
+
+        // Always install IPv6 wg0->wg0 DROP and trailing catch-all -i wg0 -j DROP
+        // unconditionally (even in entry mode when detect_egress_interface(true) is None).
+        install_wg_forward_isolation("ip6tables", &cfg.wg_interface).await?;
+        if cfg.is_entry_mode() {
+            install_entry_trunk_isolation("ip6tables").await?;
         }
 
         flush_iptables_rule(
@@ -870,6 +915,36 @@ async fn enable_forwarding_and_nat(
             )
             .await;
         }
+        flush_iptables_rule(
+            "ip6tables",
+            &[
+                "-D",
+                "FORWARD",
+                "-i",
+                &cfg.wg_interface,
+                "-o",
+                &cfg.wg_interface,
+                "-j",
+                "DROP",
+            ],
+        )
+        .await;
+        run_iptables(
+            "ip6tables",
+            &[
+                "-I",
+                "FORWARD",
+                "1",
+                "-i",
+                &cfg.wg_interface,
+                "-o",
+                &cfg.wg_interface,
+                "-j",
+                "DROP",
+            ],
+        )
+        .await
+        .map_err(|err| format!("failed to install IPv6 wg0->wg0 FORWARD DROP: {err}"))?;
         run_iptables(
             "ip6tables",
             &["-I", "INPUT", "1", "-i", &cfg.wg_interface, "-j", "DROP"],
@@ -1381,6 +1456,187 @@ async fn ensure_rule_append(bin: &str, chain: &str, spec: &[&str]) -> Result<(),
     Ok(())
 }
 
+/// Appends `spec` to the bottom of `chain` without leaving a fail-open window:
+/// appends a new bottom copy first, then removes any earlier matching copy.
+async fn ensure_rule_bottom(bin: &str, chain: &str, spec: &[&str]) -> Result<(), String> {
+    let mut check = Vec::with_capacity(2 + spec.len());
+    check.push("-C");
+    check.push(chain);
+    check.extend_from_slice(spec);
+    let existed = run_iptables(bin, &check).await.is_ok();
+
+    let mut append = Vec::with_capacity(2 + spec.len());
+    append.push("-A");
+    append.push(chain);
+    append.extend_from_slice(spec);
+    run_iptables(bin, &append)
+        .await
+        .map_err(|err| format!("failed to install {bin} {chain} rule: {err}"))?;
+
+    if existed {
+        let mut del = Vec::with_capacity(2 + spec.len());
+        del.push("-D");
+        del.push(chain);
+        del.extend_from_slice(spec);
+        let _ = run_iptables(bin, &del).await;
+    }
+    Ok(())
+}
+
+fn wg_forward_self_drop_spec(wg_iface: &str) -> [&str; 6] {
+    ["-i", wg_iface, "-o", wg_iface, "-j", "DROP"]
+}
+
+fn wg_forward_catchall_drop_spec(wg_iface: &str) -> [&str; 4] {
+    ["-i", wg_iface, "-j", "DROP"]
+}
+
+fn trunk_input_established_spec() -> [&'static str; 8] {
+    [
+        "-i",
+        "wgt+",
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "RELATED,ESTABLISHED",
+        "-j",
+        "ACCEPT",
+    ]
+}
+
+fn trunk_input_drop_spec() -> [&'static str; 4] {
+    ["-i", "wgt+", "-j", "DROP"]
+}
+
+fn trunk_forward_catchall_drop_spec() -> [&'static str; 4] {
+    ["-i", "wgt+", "-j", "DROP"]
+}
+
+/// Installs explicit `-i wg0 -o wg0 -j DROP` (top) and trailing catch-all
+/// `-i wg0 -j DROP` (bottom) in `FORWARD`.
+async fn install_wg_forward_isolation(bin: &str, wg_iface: &str) -> Result<(), String> {
+    let self_drop = wg_forward_self_drop_spec(wg_iface);
+    let mut del_self = Vec::with_capacity(2 + self_drop.len());
+    del_self.push("-D");
+    del_self.push("FORWARD");
+    del_self.extend_from_slice(&self_drop);
+    flush_iptables_rule(bin, &del_self).await;
+
+    let mut ins_self = Vec::with_capacity(3 + self_drop.len());
+    ins_self.push("-I");
+    ins_self.push("FORWARD");
+    ins_self.push("1");
+    ins_self.extend_from_slice(&self_drop);
+    run_iptables(bin, &ins_self)
+        .await
+        .map_err(|err| format!("failed to install {bin} FORWARD self-isolation rule: {err}"))?;
+
+    let catchall = wg_forward_catchall_drop_spec(wg_iface);
+    ensure_rule_bottom(bin, "FORWARD", &catchall).await
+}
+
+/// Installs `INPUT` isolation on `wgt+` (`RELATED,ESTABLISHED` ACCEPT then DROP)
+/// and trailing `FORWARD` catch-all `-i wgt+ -j DROP`.
+async fn install_entry_trunk_isolation(bin: &str) -> Result<(), String> {
+    let in_drop = trunk_input_drop_spec();
+    let in_estab = trunk_input_established_spec();
+
+    let mut del_drop = Vec::with_capacity(2 + in_drop.len());
+    del_drop.push("-D");
+    del_drop.push("INPUT");
+    del_drop.extend_from_slice(&in_drop);
+    flush_iptables_rule(bin, &del_drop).await;
+
+    let mut del_estab = Vec::with_capacity(2 + in_estab.len());
+    del_estab.push("-D");
+    del_estab.push("INPUT");
+    del_estab.extend_from_slice(&in_estab);
+    flush_iptables_rule(bin, &del_estab).await;
+
+    let mut ins_drop = Vec::with_capacity(3 + in_drop.len());
+    ins_drop.push("-I");
+    ins_drop.push("INPUT");
+    ins_drop.push("1");
+    ins_drop.extend_from_slice(&in_drop);
+    run_iptables(bin, &ins_drop)
+        .await
+        .map_err(|err| format!("failed to install {bin} INPUT DROP on wgt+: {err}"))?;
+
+    let mut ins_estab = Vec::with_capacity(3 + in_estab.len());
+    ins_estab.push("-I");
+    ins_estab.push("INPUT");
+    ins_estab.push("1");
+    ins_estab.extend_from_slice(&in_estab);
+    run_iptables(bin, &ins_estab)
+        .await
+        .map_err(|err| format!("failed to install {bin} INPUT ESTABLISHED on wgt+: {err}"))?;
+
+    let fwd_drop = trunk_forward_catchall_drop_spec();
+    ensure_rule_bottom(bin, "FORWARD", &fwd_drop).await
+}
+
+/// Parses `ip rule show` / `ip -6 rule show` output and returns stale trunk
+/// policy routing table IDs (pref 1000, table in `1000..21000`) that are not
+/// present in `active_routing_tables`.
+fn parse_stale_trunk_rule_tables(
+    rule_output: &str,
+    active_routing_tables: &HashSet<u32>,
+) -> Vec<u32> {
+    let mut stale = Vec::new();
+    let mut seen = HashSet::new();
+    for line in rule_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("1000:") {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "lookup"
+                && let Some(tbl_str) = tokens.next()
+                && let Ok(tbl) = tbl_str.parse::<u32>()
+                && (1000..21_000).contains(&tbl)
+                && !active_routing_tables.contains(&tbl)
+                && seen.insert(tbl)
+            {
+                stale.push(tbl);
+            }
+        }
+    }
+    stale
+}
+
+fn trunk_prune_forward_delete_rules<'a>(
+    wg_iface: &'a str,
+    trunk_iface: &'a str,
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    (
+        vec![
+            "-D",
+            "FORWARD",
+            "-i",
+            wg_iface,
+            "-o",
+            trunk_iface,
+            "-j",
+            "ACCEPT",
+        ],
+        vec![
+            "-D",
+            "FORWARD",
+            "-i",
+            trunk_iface,
+            "-o",
+            wg_iface,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "RELATED,ESTABLISHED",
+            "-j",
+            "ACCEPT",
+        ],
+    )
+}
+
 pub fn trunk_iface_name(exit_server_id: u64) -> String {
     format!("wgt{exit_server_id}")
 }
@@ -1692,7 +1948,14 @@ pub async fn sync_entry_trunks(
         active_tables.insert(trunk.exit_server_id);
     }
 
-    // Prune stale `wgt*` trunk interfaces no longer present in `active_tables`.
+    // Prune stale `wgt*` trunk interfaces, their policy routing rules/tables,
+    // and their iptables/ip6tables rules when no longer present in `active_tables`.
+    let active_routing_tables: HashSet<u32> = active_tables
+        .iter()
+        .map(|&id| trunk_routing_table(id))
+        .collect();
+    let has_ip6tables = cmd_exists("ip6tables");
+
     if let Ok(out) = Command::new("ip").args(["-o", "link", "show"]).output().await
         && out.status.success()
     {
@@ -1706,9 +1969,71 @@ pub async fn sync_entry_trunks(
                 && let Ok(exit_id) = id_str.parse::<u64>()
                 && !active_tables.contains(&exit_id)
             {
+                let table = trunk_routing_table(exit_id).to_string();
                 let _ = run_cmd("ip", &["link", "del", "dev", name]).await;
+                while run_cmd("ip", &["rule", "del", "lookup", &table]).await.is_ok() {}
+                while run_cmd("ip", &["-6", "rule", "del", "lookup", &table]).await.is_ok() {}
+                let _ = run_cmd("ip", &["route", "flush", "table", &table]).await;
+                let _ = run_cmd("ip", &["-6", "route", "flush", "table", &table]).await;
+
+                let (fwd_out_del, fwd_in_del) =
+                    trunk_prune_forward_delete_rules(&cfg.wg_interface, name);
+                let nat_del = masquerade_args("-D", client_range, name);
+                flush_iptables_rule("iptables", &nat_del).await;
+                flush_iptables_rule("iptables", &fwd_out_del).await;
+                flush_iptables_rule("iptables", &fwd_in_del).await;
+
+                if has_ip6tables {
+                    if let Some(v6_net) = client_v6_net {
+                        let nat6_del = masquerade_args("-D", v6_net, name);
+                        flush_iptables_rule("ip6tables", &nat6_del).await;
+                    }
+                    flush_iptables_rule("ip6tables", &fwd_out_del).await;
+                    flush_iptables_rule("ip6tables", &fwd_in_del).await;
+                }
             }
         }
+    }
+
+    // Sweep any leftover pref-1000 policy routing rules referencing inactive trunk tables.
+    for family_flag in [None, Some("-6")] {
+        let mut cmd = Command::new("ip");
+        if let Some(flag) = family_flag {
+            cmd.arg(flag);
+        }
+        if let Ok(out) = cmd.args(["rule", "show"]).output().await
+            && out.status.success()
+        {
+            let stale_tables = parse_stale_trunk_rule_tables(
+                &String::from_utf8_lossy(&out.stdout),
+                &active_routing_tables,
+            );
+            for tbl in stale_tables {
+                let tbl_s = tbl.to_string();
+                if let Some(flag) = family_flag {
+                    while run_cmd("ip", &[flag, "rule", "del", "lookup", &tbl_s])
+                        .await
+                        .is_ok()
+                    {}
+                    let _ = run_cmd("ip", &[flag, "route", "flush", "table", &tbl_s]).await;
+                } else {
+                    while run_cmd("ip", &["rule", "del", "lookup", &tbl_s])
+                        .await
+                        .is_ok()
+                    {}
+                    let _ = run_cmd("ip", &["route", "flush", "table", &tbl_s]).await;
+                }
+            }
+        }
+    }
+
+    // Re-anchor INPUT wgt+ isolation and trailing FORWARD catch-all DROP rules
+    // (`-i wg0 -j DROP`, `-i wgt+ -j DROP`) AFTER all active per-trunk ACCEPT rules.
+    let _ = install_wg_forward_isolation("iptables", &cfg.wg_interface).await;
+    let _ = install_entry_trunk_isolation("iptables").await;
+    if has_ip6tables {
+        let _ = install_wg_forward_isolation("ip6tables", &cfg.wg_interface).await;
+        let _ = install_entry_trunk_isolation("ip6tables").await;
     }
 
     for peer in peers {
@@ -1987,5 +2312,71 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t(none)\t(none)\t10.8.0.3/32\t0\t0\
         assert!(!sysctl_flag_enabled(dir.join("missing").to_str().unwrap()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h12_firewall_isolation_specs_and_stale_trunk_rule_parsing() {
+        assert_eq!(
+            wg_forward_self_drop_spec("wg0"),
+            ["-i", "wg0", "-o", "wg0", "-j", "DROP"]
+        );
+        assert_eq!(
+            wg_forward_catchall_drop_spec("wg0"),
+            ["-i", "wg0", "-j", "DROP"]
+        );
+        assert_eq!(
+            trunk_input_established_spec(),
+            [
+                "-i",
+                "wgt+",
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT"
+            ]
+        );
+        assert_eq!(trunk_input_drop_spec(), ["-i", "wgt+", "-j", "DROP"]);
+        assert_eq!(
+            trunk_forward_catchall_drop_spec(),
+            ["-i", "wgt+", "-j", "DROP"]
+        );
+
+        let (fwd_out_del, fwd_in_del) = trunk_prune_forward_delete_rules("wg0", "wgt42");
+        assert_eq!(
+            fwd_out_del,
+            vec!["-D", "FORWARD", "-i", "wg0", "-o", "wgt42", "-j", "ACCEPT"]
+        );
+        assert_eq!(
+            fwd_in_del,
+            vec![
+                "-D",
+                "FORWARD",
+                "-i",
+                "wgt42",
+                "-o",
+                "wg0",
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT"
+            ]
+        );
+
+        let rule_dump = "\
+0:\tfrom all lookup local
+1000:\tfrom 10.8.0.2 lookup 1042
+1000:\tfrom 10.8.0.3 lookup 1099
+1000:\tfrom 10.8.0.4 lookup 1099
+2000:\tfrom 10.8.0.5 lookup 1088
+32766:\tfrom all lookup main
+";
+        let mut active = HashSet::new();
+        active.insert(1042u32);
+        let stale = parse_stale_trunk_rule_tables(rule_dump, &active);
+        assert_eq!(stale, vec![1099]);
     }
 }

@@ -51,14 +51,40 @@ pub struct ServerNetwork {
     pub internal_ipv6_range: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+fn deserialize_opt_zeroizing_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.map(Zeroizing::new))
+}
+
+#[derive(Deserialize, Clone)]
 pub struct DesiredPeer {
     pub public_key: String,
     pub peer_allowed_ips: Option<String>,
     pub allocated_ip: Option<String>,
-    pub preshared_key: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_zeroizing_string")]
+    pub preshared_key: Option<Zeroizing<String>>,
     #[serde(default)]
     pub exit_server_id: Option<u64>,
+}
+
+impl std::fmt::Debug for DesiredPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesiredPeer")
+            .field("public_key", &self.public_key)
+            .field("peer_allowed_ips", &self.peer_allowed_ips)
+            .field("allocated_ip", &self.allocated_ip)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("exit_server_id", &self.exit_server_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -370,9 +396,11 @@ impl ControlPlaneClient {
         if !status.is_success() {
             return Err(format!("HTTP {}", status.as_u16()));
         }
-        let body = read_bounded_bytes(resp, MAX_PEERS_JSON_BYTES)
-            .await
-            .map_err(|e| format!("peer snapshot response rejected: {e}"))?;
+        let body = Zeroizing::new(
+            read_bounded_bytes(resp, MAX_PEERS_JSON_BYTES)
+                .await
+                .map_err(|e| format!("peer snapshot response rejected: {e}"))?,
+        );
         serde_json::from_slice::<PeersResponse>(&body)
             .map_err(|e| format!("invalid peer snapshot JSON: {e}"))
     }
@@ -584,5 +612,22 @@ mod tests {
         if std::env::var_os("MAID_SEND_PEER_DNS_HEADER").is_none() {
             assert!(!send_peer_dns_header_from_env());
         }
+    }
+
+    #[test]
+    fn desired_peer_zeroizes_and_redacts_preshared_key_in_debug() {
+        let psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let json = serde_json::json!({
+            "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            "peer_allowed_ips": "10.8.0.2/32",
+            "allocated_ip": "10.8.0.2/32",
+            "preshared_key": psk,
+            "exit_server_id": 7
+        });
+        let peer: DesiredPeer = serde_json::from_value(json).unwrap();
+        assert_eq!(peer.preshared_key.as_deref().map(String::as_str), Some(psk));
+        let dbg = format!("{peer:?}");
+        assert!(!dbg.contains(psk), "Debug output leaked preshared_key: {dbg}");
+        assert!(dbg.contains("[REDACTED]"), "expected redacted marker in {dbg}");
     }
 }
