@@ -63,7 +63,7 @@ Configured through environment variables (usually `/etc/elektrine-maid-agent.env
 - `NODE_NAME`, `NODE_LOCATION`, `NODE_COUNTRY_CODE`, `NODE_CITY`, `PUBLIC_IP`, `ENDPOINT_HOST`, `ENDPOINT_PORT` (`51820`): Node identity and WireGuard endpoint.
 - `WG_INTERFACE` (`wg0`), `LISTEN_PORT` (`ENDPOINT_PORT`), `EGRESS_INTERFACE`, `EGRESS_INTERFACE6`, `MANAGE_INTERFACE` (`1`), `MAID_WG_IPV6_SUPERNET` (`fd42:4d41:6964::/48`): Interface and routing.
 - `RAM_ONLY` (`0`), `STATE_DIR` (`/run/elektrine-maid` when `RAM_ONLY=1`, else `/var/lib/elektrine-maid`), `ATTEST_INTERVAL` (`300`): RAM-only mode and attestation cadence.
-- `POLL_INTERVAL` (`15`), `ENABLE_SSE_PUSH` (`1`), `SSE_STREAM_MAX_TIME` (`1800`), `ACTIVE_WINDOW` (`180`), `MAID_PQ_PSK_PORT` (`51821`), `MAID_AGENT_MAX_USERS` (`100`), `DNS_FILTERING_RELAY` (`0`), `MAID_ENV_FILE` (`/etc/elektrine-maid-agent.env`): Peer sync, PQ PSK port, user cap, and DNS relay.
+- `POLL_INTERVAL` (`15`), `ENABLE_SSE_PUSH` (`1`), `SSE_STREAM_MAX_TIME` (`1800`), `ACTIVE_WINDOW` (`180`), `MAID_PQ_PSK_PORT` (`51821`), `MAID_AGENT_MAX_USERS` (`100`), `DNS_FILTERING_RELAY` (`0`), `MAID_WG_ALLOW_TCP_PORTS` (comma-separated extra TCP ports on the WireGuard gateway IP, e.g. `1025,1143,8080,8081` for `mail_bridge`), `MAID_ENV_FILE` (`/etc/elektrine-maid-agent.env`): Peer sync, PQ PSK port, user cap, tunnel allowlist, and DNS relay.
 
 ## Source
 

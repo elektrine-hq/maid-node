@@ -39,6 +39,7 @@ pub struct Config {
     pub pq_psk_port: u16,
     pub max_users: u64,
     pub dns_filtering_relay: bool,
+    pub wg_allow_tcp_ports: Vec<u16>,
     pub node_mode: String,
     pub env_file: PathBuf,
 }
@@ -79,6 +80,7 @@ impl fmt::Debug for Config {
             .field("pq_psk_port", &self.pq_psk_port)
             .field("max_users", &self.max_users)
             .field("dns_filtering_relay", &self.dns_filtering_relay)
+            .field("wg_allow_tcp_ports", &self.wg_allow_tcp_ports)
             .field("node_mode", &self.node_mode)
             .field("env_file", &self.env_file)
             .finish()
@@ -119,6 +121,30 @@ pub fn validate_interface_name(name: &str) -> Result<(), String> {
         return Err(format!("invalid network interface name: {name:?}"));
     }
     Ok(())
+}
+
+pub fn parse_allow_tcp_ports(raw: Option<&str>) -> Result<Vec<u16>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut ports = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let port = token
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| {
+                format!("invalid port in MAID_WG_ALLOW_TCP_PORTS: {token:?} (expected 1..=65535)")
+            })?;
+        ports.push(port);
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
 }
 
 impl Config {
@@ -191,6 +217,9 @@ impl Config {
             pq_psk_port: env_u16("MAID_PQ_PSK_PORT", 51821)?,
             max_users: env_u64("MAID_AGENT_MAX_USERS", 100)?.max(1),
             dns_filtering_relay: env_bool("DNS_FILTERING_RELAY", false),
+            wg_allow_tcp_ports: parse_allow_tcp_ports(
+                env_trimmed("MAID_WG_ALLOW_TCP_PORTS").as_deref(),
+            )?,
             node_mode,
             env_file: PathBuf::from(
                 env_trimmed("MAID_ENV_FILE")
@@ -714,6 +743,7 @@ mod tests {
             pq_psk_port: 51821,
             max_users: 100,
             dns_filtering_relay: false,
+            wg_allow_tcp_ports: Vec::new(),
             node_mode: "exit".to_string(),
             env_file: env_file.clone(),
         };
@@ -735,5 +765,18 @@ mod tests {
         assert!(cfg.fleet_registration_key.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_allow_tcp_ports_validates_sorts_and_dedups() {
+        assert_eq!(parse_allow_tcp_ports(None).unwrap(), Vec::<u16>::new());
+        assert_eq!(parse_allow_tcp_ports(Some("  ")).unwrap(), Vec::<u16>::new());
+        assert_eq!(
+            parse_allow_tcp_ports(Some("8081, 1143, 1025, 8080, 1143")).unwrap(),
+            vec![1025, 1143, 8080, 8081]
+        );
+        assert!(parse_allow_tcp_ports(Some("0")).is_err());
+        assert!(parse_allow_tcp_ports(Some("1025,abc")).is_err());
+        assert!(parse_allow_tcp_ports(Some("70000")).is_err());
     }
 }

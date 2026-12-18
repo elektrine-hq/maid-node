@@ -569,6 +569,27 @@ async fn enable_forwarding_and_nat(
             ],
         )
         .await;
+        for port in &cfg.wg_allow_tcp_ports {
+            let port_str = port.to_string();
+            flush_iptables_rule(
+                "iptables",
+                &[
+                    "-D",
+                    "INPUT",
+                    "-i",
+                    &cfg.wg_interface,
+                    "-d",
+                    gw_ip,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    &port_str,
+                    "-j",
+                    "ACCEPT",
+                ],
+            )
+            .await;
+        }
     }
 
     for cidr in BLOCKED_IPV4_CIDRS {
@@ -700,6 +721,31 @@ async fn enable_forwarding_and_nat(
         )
         .await
         .map_err(|err| format!("failed to install IPv4 PQ PSK INPUT rule: {err}"))?;
+        for port in &cfg.wg_allow_tcp_ports {
+            let port_str = port.to_string();
+            run_iptables(
+                "iptables",
+                &[
+                    "-I",
+                    "INPUT",
+                    "1",
+                    "-i",
+                    &cfg.wg_interface,
+                    "-d",
+                    gw_ip,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    &port_str,
+                    "-j",
+                    "ACCEPT",
+                ],
+            )
+            .await
+            .map_err(|err| {
+                format!("failed to install IPv4 WG allowlisted TCP port {port_str} INPUT rule: {err}")
+            })?;
+        }
         if cfg.dns_filtering_relay {
             run_iptables(
                 "iptables",
@@ -868,6 +914,27 @@ async fn enable_forwarding_and_nat(
                 ],
             )
             .await;
+            for port in &cfg.wg_allow_tcp_ports {
+                let port_str = port.to_string();
+                flush_iptables_rule(
+                    "ip6tables",
+                    &[
+                        "-D",
+                        "INPUT",
+                        "-i",
+                        &cfg.wg_interface,
+                        "-d",
+                        gw6,
+                        "-p",
+                        "tcp",
+                        "--dport",
+                        &port_str,
+                        "-j",
+                        "ACCEPT",
+                    ],
+                )
+                .await;
+            }
         }
         for cidr in BLOCKED_IPV6_CIDRS {
             flush_iptables_rule(
@@ -995,6 +1062,33 @@ async fn enable_forwarding_and_nat(
             )
             .await
             .map_err(|err| format!("failed to install IPv6 PQ PSK INPUT rule: {err}"))?;
+            for port in &cfg.wg_allow_tcp_ports {
+                let port_str = port.to_string();
+                run_iptables(
+                    "ip6tables",
+                    &[
+                        "-I",
+                        "INPUT",
+                        "1",
+                        "-i",
+                        &cfg.wg_interface,
+                        "-d",
+                        gw6,
+                        "-p",
+                        "tcp",
+                        "--dport",
+                        &port_str,
+                        "-j",
+                        "ACCEPT",
+                    ],
+                )
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to install IPv6 WG allowlisted TCP port {port_str} INPUT rule: {err}"
+                    )
+                })?;
+            }
         }
     }
 
