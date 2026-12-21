@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::process;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -7,7 +8,7 @@ use tokio::sync::Notify;
 use maid_node::attestation::AttestationIdentity;
 use maid_node::client::{ControlPlaneClient, PeersResponse, RegisterParams};
 use maid_node::config::{Config, NodeCredentials};
-use maid_node::dns_relay::{DnsRelayHandle, spawn_dns_relay};
+use maid_node::dns_relay::{DnsRelayHandle, spawn_dns_relay, spawn_local_dns_relay};
 use maid_node::hardening::{
     block_sev_snp_derived_key_ioctl, enforce_ram_only_host, harden_process_ram,
 };
@@ -268,13 +269,18 @@ async fn reconcile_full(
         return;
     };
 
-    if cfg.dns_filtering_relay
-        && !cfg.is_entry_mode()
+    if !cfg.is_entry_mode()
         && dns_handle.is_none()
         && let Some(ref srv) = resp.server
         && let Some(ref range) = srv.internal_ip_range
     {
-        match spawn_dns_relay(range, &cfg.wg_interface, client.clone(), creds.clone()) {
+        let relay_res = if cfg.dns_filtering_relay {
+            spawn_dns_relay(range, &cfg.wg_interface, client.clone(), creds.clone())
+        } else {
+            let local_unbound = SocketAddr::from(([127, 0, 0, 1], 53));
+            spawn_local_dns_relay(range, &cfg.wg_interface, local_unbound)
+        };
+        match relay_res {
             Ok(handle) => *dns_handle = Some(handle),
             Err(err) => eprintln!("WARN: failed to start DNS relay: {err}"),
         }

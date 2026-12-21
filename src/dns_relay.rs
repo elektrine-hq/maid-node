@@ -224,11 +224,42 @@ impl DnsRelayHandle {
     }
 }
 
+#[derive(Clone)]
+pub enum DnsRelayUpstream {
+    /// Forward DNS queries over HTTPS to the Elektrine control plane for per-user filtering.
+    ControlPlane {
+        client: ControlPlaneClient,
+        creds: NodeCredentials,
+    },
+    /// Forward DNS queries directly to a local validating resolver (e.g. Unbound on 127.0.0.1:53).
+    LocalUnbound(SocketAddr),
+}
+
 pub fn spawn_dns_relay(
     cidr: &str,
     wg_interface: &str,
     client: ControlPlaneClient,
     creds: NodeCredentials,
+) -> Result<DnsRelayHandle, String> {
+    spawn_dns_relay_with_upstream(
+        cidr,
+        wg_interface,
+        DnsRelayUpstream::ControlPlane { client, creds },
+    )
+}
+
+pub fn spawn_local_dns_relay(
+    cidr: &str,
+    wg_interface: &str,
+    upstream: SocketAddr,
+) -> Result<DnsRelayHandle, String> {
+    spawn_dns_relay_with_upstream(cidr, wg_interface, DnsRelayUpstream::LocalUnbound(upstream))
+}
+
+pub fn spawn_dns_relay_with_upstream(
+    cidr: &str,
+    wg_interface: &str,
+    upstream: DnsRelayUpstream,
 ) -> Result<DnsRelayHandle, String> {
     let (policy, gateway) = RelayPolicy::from_ipv4_cidr(cidr)?;
     let bind_addr = SocketAddr::V4(SocketAddrV4::new(gateway, 53));
@@ -241,9 +272,13 @@ pub fn spawn_dns_relay(
     let tcp_peers = Arc::new(TcpPeerTracker::default());
     let policy = Arc::new(policy);
 
+    let mode_label = match &upstream {
+        DnsRelayUpstream::ControlPlane { .. } => "filtering relay (control plane)".to_string(),
+        DnsRelayUpstream::LocalUnbound(addr) => format!("local validating relay ({addr})"),
+    };
+
     let udp_sock = Arc::new(udp_sock);
-    let client_u = client.clone();
-    let creds_u = creds.clone();
+    let upstream_u = upstream.clone();
     let policy_u = Arc::clone(&policy);
     let udp_task = tokio::spawn(async move {
         let mut buf = [0u8; MAX_DNS_UDP_LEN + 1];
@@ -265,11 +300,10 @@ pub fn spawn_dns_relay(
             };
             let packet = buf[..len].to_vec();
             let sock = Arc::clone(&udp_sock);
-            let client = client_u.clone();
-            let creds = creds_u.clone();
+            let upstream = upstream_u.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let answer = forward_or_servfail(&client, &creds, &packet, peer_addr.ip()).await;
+                let answer = forward_or_servfail(&upstream, &packet, peer_addr.ip()).await;
                 if !answer.is_empty() {
                     let wire = truncate_udp_response(&answer);
                     let _ = sock.send_to(&wire, peer_addr).await;
@@ -296,21 +330,20 @@ pub fn spawn_dns_relay(
                 drop(stream);
                 continue;
             };
-            let client = client.clone();
-            let creds = creds.clone();
+            let upstream = upstream.clone();
             let policy = Arc::clone(&policy);
             let tracker = Arc::clone(&tcp_peers);
             tokio::spawn(async move {
                 let _permit = permit;
-                handle_tcp_client(stream, peer_addr.ip(), &policy, &client, &creds).await;
+                handle_tcp_client(stream, peer_addr.ip(), &policy, &upstream).await;
                 tracker.release(peer_addr.ip());
             });
         }
     });
 
     eprintln!(
-        "INFO: started WireGuard-only DNS filtering relay on {}:53 (iface={})",
-        gateway, wg_interface
+        "INFO: started WireGuard-only DNS {} on {}:53 (iface={})",
+        mode_label, gateway, wg_interface
     );
 
     Ok(DnsRelayHandle { udp_task, tcp_task })
@@ -377,8 +410,7 @@ async fn handle_tcp_client(
     mut stream: TcpStream,
     peer_ip: IpAddr,
     policy: &RelayPolicy,
-    client: &ControlPlaneClient,
-    creds: &NodeCredentials,
+    upstream: &DnsRelayUpstream,
 ) {
     let deadline = tokio::time::Instant::now() + TCP_CONN_LIFETIME;
     for _ in 0..TCP_MAX_QUERIES_PER_CONN {
@@ -388,20 +420,81 @@ async fn handle_tcp_client(
         if !policy.permitted(peer_ip) {
             return;
         }
-        let answer = forward_or_servfail(client, creds, &packet, peer_ip).await;
+        let answer = forward_or_servfail(upstream, &packet, peer_ip).await;
         if !write_tcp_dns_frame(&mut stream, &answer, deadline).await {
             return;
         }
     }
 }
 
+async fn forward_via_local_unbound(upstream: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
+    const LOCAL_DNS_TIMEOUT: Duration = Duration::from_secs(3);
+    let bind_ip: SocketAddr = if upstream.is_ipv6() {
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    };
+
+    if let Ok(sock) = UdpSocket::bind(bind_ip).await
+        && sock.connect(upstream).await.is_ok()
+        && matches!(
+            tokio::time::timeout(LOCAL_DNS_TIMEOUT, sock.send(packet)).await,
+            Ok(Ok(_))
+        )
+    {
+        let mut buf = vec![0u8; MAX_DNS_UDP_LEN];
+        if let Ok(Ok(len)) = tokio::time::timeout(LOCAL_DNS_TIMEOUT, sock.recv(&mut buf)).await {
+            buf.truncate(len);
+            // Retry over TCP if TC=1 (truncated UDP response).
+            let truncated = buf.len() >= MIN_DNS_LEN && (buf[2] & 0x02) != 0;
+            if !truncated && valid_dns_response(packet, &buf) {
+                return Some(buf);
+            }
+        }
+    }
+
+    // TCP fallback (handles TC=1 and large DNSSEC/HTTPS replies cleanly).
+    let mut stream = tokio::time::timeout(LOCAL_DNS_TIMEOUT, TcpStream::connect(upstream))
+        .await
+        .ok()?
+        .ok()?;
+    let deadline = tokio::time::Instant::now() + LOCAL_DNS_TIMEOUT;
+    if !write_tcp_dns_frame(&mut stream, packet, deadline).await {
+        return None;
+    }
+    let mut len_buf = [0u8; 2];
+    tokio::time::timeout(LOCAL_DNS_TIMEOUT, stream.read_exact(&mut len_buf))
+        .await
+        .ok()?
+        .ok()?;
+    let resp_len = u16::from_be_bytes(len_buf) as usize;
+    if !(MIN_DNS_LEN..=u16::MAX as usize).contains(&resp_len) {
+        return None;
+    }
+    let mut resp = vec![0u8; resp_len];
+    tokio::time::timeout(LOCAL_DNS_TIMEOUT, stream.read_exact(&mut resp))
+        .await
+        .ok()?
+        .ok()?;
+    if valid_dns_response(packet, &resp) {
+        Some(resp)
+    } else {
+        None
+    }
+}
+
 async fn forward_or_servfail(
-    client: &ControlPlaneClient,
-    creds: &NodeCredentials,
+    upstream: &DnsRelayUpstream,
     packet: &[u8],
     peer_ip: IpAddr,
 ) -> Vec<u8> {
-    if let Some(answer) = client.post_dns_query(creds, packet, peer_ip).await
+    let answer = match upstream {
+        DnsRelayUpstream::ControlPlane { client, creds } => {
+            client.post_dns_query(creds, packet, peer_ip).await
+        }
+        DnsRelayUpstream::LocalUnbound(addr) => forward_via_local_unbound(*addr, packet).await,
+    };
+    if let Some(answer) = answer
         && valid_dns_response(packet, &answer)
     {
         return answer;
@@ -631,5 +724,52 @@ mod tests {
         let wire = truncate_udp_response(&big);
         assert_eq!(wire.len(), 12);
         assert_eq!(&wire[0..4], &[0x12, 0x34, 0x83, 0x80]);
+    }
+
+    #[tokio::test]
+    async fn forward_via_local_unbound_retries_tcp_on_tc_bit() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = TcpListener::bind(addr).await.unwrap();
+
+        let question = b"\x07example\x03com\x00\x00\x01\x00\x01";
+        let mut query = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(question);
+
+        // UDP responds with TC=1; TCP responds with full non-truncated answer.
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let mut tc_resp = buf[..len].to_vec();
+            tc_resp[2] = 0x83; // QR=1, TC=1, RD=1
+            tc_resp[3] = 0x80;
+            udp.send_to(&tc_resp, peer).await.unwrap();
+        });
+
+        let expected_tcp = {
+            let mut resp = query.clone();
+            resp[2] = 0x81; // QR=1, TC=0, RD=1
+            resp[3] = 0xA0; // RA=1, AD=1
+            resp
+        };
+        let expected_clone = expected_tcp.clone();
+        let tcp_task = tokio::spawn(async move {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let mut len_buf = [0u8; 2];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let qlen = u16::from_be_bytes(len_buf) as usize;
+            let mut qbuf = vec![0u8; qlen];
+            stream.read_exact(&mut qbuf).await.unwrap();
+            let rlen = (expected_clone.len() as u16).to_be_bytes();
+            stream.write_all(&rlen).await.unwrap();
+            stream.write_all(&expected_clone).await.unwrap();
+        });
+
+        let got = forward_via_local_unbound(addr, &query)
+            .await
+            .expect("TCP fallback should succeed");
+        assert_eq!(got, expected_tcp);
+        udp_task.await.unwrap();
+        tcp_task.await.unwrap();
     }
 }

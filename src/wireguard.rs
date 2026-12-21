@@ -746,7 +746,7 @@ async fn enable_forwarding_and_nat(
                 format!("failed to install IPv4 WG allowlisted TCP port {port_str} INPUT rule: {err}")
             })?;
         }
-        if cfg.dns_filtering_relay {
+        if !cfg.is_entry_mode() {
             run_iptables(
                 "iptables",
                 &[
