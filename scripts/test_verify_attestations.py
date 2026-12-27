@@ -1174,6 +1174,215 @@ class VerifyAttestationsTests(unittest.TestCase):
         }
         self.assertEqual(va.verify_manifest_bindings(out_entry)["hostname"], "mx.elektrine.com")
 
+    def test_latest_sorts_by_kt_position_descending_and_fails_closed_on_missing_sev(self) -> None:
+        import urllib.parse
+
+        # 1. Unit check: _select_latest_entries picks highest integer kt_position
+        #    even when an untrusted server puts an older entry first.
+        reordered = [
+            {"kind": "maid_node", "subject": "node-1", "kt_position": 2, "tag": "old"},
+            {"kind": "maid_node", "subject": "node-1", "kt_position": 9, "tag": "new"},
+            {"kind": "maid_node", "subject": "node-1", "kt_position": 5, "tag": "mid"},
+        ]
+        selected = va._select_latest_entries(reordered)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["kt_position"], 9)
+        self.assertEqual(selected[0]["tag"], "new")
+
+        # 2. End-to-end CLI checks against a local mock KT server:
+        #    (a) non-SEV entry with --expected-measurement or --require-report-data-v2 fails closed
+        #    (b) reordered entries where older benign entry precedes newer rogue entry fails closed
+        with tempfile.TemporaryDirectory() as tmp:
+            log_priv, log_pub = _gen_ed25519_keypair(tmp, "kt_log_h20")
+            wit_priv, wit_pub = _gen_ed25519_keypair(tmp, "kt_wit_h20")
+            origin = "elektrine.example/kt/test-h20"
+            wit_name = "test-witness-h20"
+
+            def _make_entry(
+                pos: int, subject: str, server_id: int, *, with_sev: bool, meas_byte: int
+            ) -> tuple[dict, bytes]:
+                chip_id = bytes([0x44] * 64)
+                measurement = bytes([meas_byte] * 48)
+                wg_pk = base64.b64encode(bytes([0x50 + pos] * 32)).decode()
+                att_pk = base64.b64encode(bytes([0x60 + pos] * 32)).decode()
+                agent_sha = f"{pos + 1:x}" * 64
+                kt_addr = f"_maid-node-{server_id}@elektrine.internal"
+
+                manifest: dict = {
+                    "agent_sha256": agent_sha,
+                    "amd_sev_snp": with_sev,
+                    "attestation_pubkey": att_pk,
+                    "boot_digest": "sha256:" + ("c" * 64),
+                    "boot_id": f"boot-h20-{pos}",
+                    "booted_at": "2026-12-03T00:00:00Z",
+                    "kernel_release": "6.12.0",
+                    "ram_only_verified": True,
+                    "server_id": server_id,
+                    "version": "maid-ram-attest-v1",
+                    "wg_public_key": wg_pk,
+                }
+                report_b64 = None
+                if with_sev:
+                    manifest.update(
+                        {
+                            "sev_snp_chip_id_fp": hashlib.sha256(chip_id).hexdigest()[:16],
+                            "sev_snp_generation": "Milan",
+                            "sev_snp_measurement": measurement.hex(),
+                            "sev_snp_report_data_version": 2,
+                        }
+                    )
+                    rd, _ = va.compute_expected_report_data("maid_node", wg_pk, manifest=manifest)
+                    _, _, _, vcek_key, _ = _build_amd_pki(tmp, chip_id=chip_id)
+                    report_b64 = _build_signed_sev_snp_report(
+                        vcek_key, tmp, report_data=rd, chip_id=chip_id, measurement=measurement
+                    )
+
+                manifest_json = json.dumps(manifest, sort_keys=True)
+                manifest_bytes = manifest_json.encode("utf-8")
+                manifest_fp = f"manifest:{va.sha256(manifest_bytes).hex()}"
+                leaf = _make_kt_leaf(kt_addr, manifest_bytes)
+                entry: dict = {
+                    "kt_position": pos,
+                    "kt_address": kt_addr,
+                    "kind": "maid_node",
+                    "subject": subject,
+                    "version": "maid-ram-attest-v1",
+                    "boot_id": f"boot-h20-{pos}",
+                    "boot_digest": "sha256:" + ("c" * 64),
+                    "kernel_release": "6.12.0",
+                    "binary_sha256": agent_sha,
+                    "public_key": wg_pk,
+                    "attestation_pubkey": att_pk,
+                    "ram_only_verified": True,
+                    "amd_sev_snp": with_sev,
+                    "manifest_fingerprint": manifest_fp,
+                    "manifest_json": manifest_json,
+                }
+                if with_sev:
+                    entry.update(
+                        {
+                            "sev_snp_generation": "Milan",
+                            "sev_snp_measurement": measurement.hex(),
+                            "sev_snp_chip_id_fp": hashlib.sha256(chip_id).hexdigest()[:16],
+                            "sev_snp_report_data_version": 2,
+                            "sev_snp_report": report_b64,
+                        }
+                    )
+                return entry, leaf
+
+            good_meas = bytes([0xAA] * 48).hex()
+            # pos 0: valid SEV-SNP entry matching good_meas
+            # pos 1: newer rogue SEV-SNP entry for SAME subject with wrong measurement (0xBB)
+            # pos 2: non-SEV entry (amd_sev_snp=false, no sev_snp_report)
+            e0, l0 = _make_entry(0, "node-1", 1, with_sev=True, meas_byte=0xAA)
+            e1, l1 = _make_entry(1, "node-1", 1, with_sev=True, meas_byte=0xBB)
+            e2, l2 = _make_entry(2, "node-nosev", 2, with_sev=False, meas_byte=0xCC)
+
+            leaves = [l0, l1, l2]
+            leaf_hashes = [va.kt_leaf_hash(l) for l in leaves]
+            root_3 = _merkle_root(leaf_hashes)
+            checkpoint_n3 = _build_signed_checkpoint(
+                tmp, origin, 3, root_3, log_priv, log_pub, wit_name, wit_priv, wit_pub
+            )
+            scenario = {"entries": [e2]}
+
+            class MockH20Server(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):  # noqa: N802
+                    parsed = urllib.parse.urlparse(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/api/kt/checkpoint":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(checkpoint_n3.encode("utf-8"))
+                    elif parsed.path == "/api/attestations/log":
+                        body = json.dumps(
+                            {
+                                "kt_head": {
+                                    "size": 3,
+                                    "root": base64.b64encode(root_3).decode(),
+                                },
+                                "entries": scenario["entries"],
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif parsed.path == "/api/kt/proof":
+                        addr = qs["address"][0]
+                        fp = qs["fingerprint"][0]
+                        idx = next(
+                            i
+                            for i, e in enumerate([e0, e1, e2])
+                            if e["kt_address"] == addr and e["manifest_fingerprint"] == fp
+                        )
+                        path = [
+                            base64.b64encode(h).decode()
+                            for h in _inclusion_path(idx, leaf_hashes)
+                        ]
+                        body = json.dumps(
+                            {
+                                "position": idx,
+                                "leaf": base64.b64encode(leaves[idx]).decode(),
+                                "path": path,
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+                def log_message(self, format, *args):  # noqa: A002
+                    return
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockH20Server)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base_args = [
+                    "--base-url",
+                    f"http://127.0.0.1:{port}",
+                    "--allow-insecure-http",
+                    "--skip-amd-kds",
+                    "--kt-origin",
+                    origin,
+                    "--kt-pubkey",
+                    base64.b64encode(log_pub).decode(),
+                    "--witness",
+                    f"{wit_name}={base64.b64encode(wit_pub).decode()}",
+                    "--witness-quorum",
+                    "1",
+                ]
+                # Case A: non-SEV entry MUST fail when --expected-measurement is set
+                scenario["entries"] = [e2]
+                rc = va.main(base_args + ["--expected-measurement", good_meas])
+                self.assertEqual(rc, 1)
+
+                # Case B: non-SEV entry MUST fail when --require-report-data-v2 is set
+                rc = va.main(base_args + ["--require-report-data-v2"])
+                self.assertEqual(rc, 1)
+
+                # Case C: reordered entries (older good pos=0 BEFORE newer rogue pos=1)
+                # MUST select pos=1 (highest kt_position) and FAIL measurement check
+                scenario["entries"] = [e0, e1]
+                rc = va.main(base_args + ["--latest", "--expected-measurement", good_meas])
+                self.assertEqual(rc, 1)
+
+                # Sanity: when only good pos=0 is present, verification succeeds
+                scenario["entries"] = [e0]
+                rc = va.main(
+                    base_args
+                    + ["--latest", "--expected-measurement", good_meas, "--require-report-data-v2"]
+                )
+                self.assertEqual(rc, 0)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

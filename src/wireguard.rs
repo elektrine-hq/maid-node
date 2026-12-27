@@ -234,7 +234,8 @@ pub async fn detect_public_ip_from_route() -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    parse_route_token(&String::from_utf8_lossy(&output.stdout), "src")
+    let candidate = parse_route_token(&String::from_utf8_lossy(&output.stdout), "src")?;
+    crate::client::parse_global_public_ip(&candidate)
 }
 
 pub async fn detect_egress_interface(v6: bool) -> Option<String> {
@@ -310,9 +311,7 @@ pub async fn ensure_interface(
         return Ok(());
     }
     if !valid_ipv4_cidr(range) {
-        return Err(format!(
-            "refusing invalid IPv4 CIDR from origin: {range}"
-        ));
+        return Err(format!("refusing invalid IPv4 CIDR from origin: {range}"));
     }
     let clean_v6_range = ipv6_range.filter(|v6| {
         if valid_ipv6_cidr(v6) {
@@ -442,7 +441,16 @@ async fn enable_forwarding_and_nat(
         // Client WireGuard traffic may ONLY exit via encrypted `wgt*` trunks.
         flush_iptables_rule(
             "iptables",
-            &["-D", "FORWARD", "-i", &cfg.wg_interface, "-o", &egress, "-j", "ACCEPT"],
+            &[
+                "-D",
+                "FORWARD",
+                "-i",
+                &cfg.wg_interface,
+                "-o",
+                &egress,
+                "-j",
+                "ACCEPT",
+            ],
         )
         .await;
         ensure_rule_top(
@@ -491,13 +499,23 @@ async fn enable_forwarding_and_nat(
     install_wg_forward_isolation("iptables", &cfg.wg_interface).await?;
     if cfg.is_entry_mode() {
         install_entry_trunk_isolation("iptables").await?;
+        install_entry_trunk_pq_guard("iptables", &cfg.wg_interface, cfg.pq_psk_port).await?;
     }
 
-    flush_iptables_rule(
+    // Fail closed with zero open window on restart/reconfiguration: insert an
+    // INPUT DROP at position 1 before flushing old ACCEPT rules or rebuilding
+    // FORWARD rules, then deduplicate extra trailing DROP rules after rebuild.
+    run_iptables(
         "iptables",
-        &["-D", "INPUT", "-i", &cfg.wg_interface, "-j", "DROP"],
+        &["-I", "INPUT", "1", "-i", &cfg.wg_interface, "-j", "DROP"],
     )
-    .await;
+    .await
+    .map_err(|err| {
+        format!(
+            "failed to install IPv4 INPUT DROP guard on {}: {err}",
+            cfg.wg_interface
+        )
+    })?;
     flush_iptables_rule(
         "iptables",
         &[
@@ -670,17 +688,9 @@ async fn enable_forwarding_and_nat(
     .await
     .map_err(|err| format!("failed to install IPv4 wg0->wg0 FORWARD DROP: {err}"))?;
 
-    run_iptables(
-        "iptables",
-        &["-I", "INPUT", "1", "-i", &cfg.wg_interface, "-j", "DROP"],
-    )
-    .await
-    .map_err(|err| {
-        format!(
-            "failed to install IPv4 INPUT DROP on {}: {err}",
-            cfg.wg_interface
-        )
-    })?;
+    // Position 1 is already `-i <wg_interface> -j DROP`; remove any stale
+    // duplicate DROP rules below position 1 without ever leaving INPUT open.
+    dedup_input_drop_keep_top("iptables", &cfg.wg_interface).await;
     run_iptables(
         "iptables",
         &[
@@ -701,26 +711,28 @@ async fn enable_forwarding_and_nat(
     .map_err(|err| format!("failed to install IPv4 INPUT ESTABLISHED rule: {err}"))?;
 
     if !gw_ip.is_empty() {
-        run_iptables(
-            "iptables",
-            &[
-                "-I",
-                "INPUT",
-                "1",
-                "-i",
-                &cfg.wg_interface,
-                "-d",
-                gw_ip,
-                "-p",
-                "tcp",
-                "--dport",
-                &pq_port,
-                "-j",
-                "ACCEPT",
-            ],
-        )
-        .await
-        .map_err(|err| format!("failed to install IPv4 PQ PSK INPUT rule: {err}"))?;
+        if should_open_pq_psk_firewall_port(cfg) {
+            run_iptables(
+                "iptables",
+                &[
+                    "-I",
+                    "INPUT",
+                    "1",
+                    "-i",
+                    &cfg.wg_interface,
+                    "-d",
+                    gw_ip,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    &pq_port,
+                    "-j",
+                    "ACCEPT",
+                ],
+            )
+            .await
+            .map_err(|err| format!("failed to install IPv4 PQ PSK INPUT rule: {err}"))?;
+        }
         for port in &cfg.wg_allow_tcp_ports {
             let port_str = port.to_string();
             run_iptables(
@@ -743,7 +755,9 @@ async fn enable_forwarding_and_nat(
             )
             .await
             .map_err(|err| {
-                format!("failed to install IPv4 WG allowlisted TCP port {port_str} INPUT rule: {err}")
+                format!(
+                    "failed to install IPv4 WG allowlisted TCP port {port_str} INPUT rule: {err}"
+                )
             })?;
         }
         if !cfg.is_entry_mode() {
@@ -837,7 +851,9 @@ async fn enable_forwarding_and_nat(
                 if run_iptables("ip6tables", &nat_check).await.is_err() {
                     let nat_add = masquerade_args("-A", v6_net, egress6);
                     run_iptables("ip6tables", &nat_add).await.map_err(|err| {
-                        format!("failed to add IPv6 NAT MASQUERADE for {v6_net} via {egress6}: {err}")
+                        format!(
+                            "failed to add IPv6 NAT MASQUERADE for {v6_net} via {egress6}: {err}"
+                        )
                     })?;
                     eprintln!("INFO: added IPv6 NAT MASQUERADE for {v6_net} via {egress6}");
                 }
@@ -872,13 +888,23 @@ async fn enable_forwarding_and_nat(
         install_wg_forward_isolation("ip6tables", &cfg.wg_interface).await?;
         if cfg.is_entry_mode() {
             install_entry_trunk_isolation("ip6tables").await?;
+            install_entry_trunk_pq_guard("ip6tables", &cfg.wg_interface, cfg.pq_psk_port).await?;
         }
 
-        flush_iptables_rule(
+        // Fail closed with zero open window on restart/reconfiguration: insert an
+        // IPv6 INPUT DROP at position 1 before flushing old ACCEPT rules or
+        // rebuilding FORWARD rules, then deduplicate trailing DROP copies.
+        run_iptables(
             "ip6tables",
-            &["-D", "INPUT", "-i", &cfg.wg_interface, "-j", "DROP"],
+            &["-I", "INPUT", "1", "-i", &cfg.wg_interface, "-j", "DROP"],
         )
-        .await;
+        .await
+        .map_err(|err| {
+            format!(
+                "failed to install IPv6 INPUT DROP guard on {}: {err}",
+                cfg.wg_interface
+            )
+        })?;
         flush_iptables_rule(
             "ip6tables",
             &[
@@ -1012,17 +1038,9 @@ async fn enable_forwarding_and_nat(
         )
         .await
         .map_err(|err| format!("failed to install IPv6 wg0->wg0 FORWARD DROP: {err}"))?;
-        run_iptables(
-            "ip6tables",
-            &["-I", "INPUT", "1", "-i", &cfg.wg_interface, "-j", "DROP"],
-        )
-        .await
-        .map_err(|err| {
-            format!(
-                "failed to install IPv6 INPUT DROP on {}: {err}",
-                cfg.wg_interface
-            )
-        })?;
+        // Position 1 is already `-i <wg_interface> -j DROP`; remove stale
+        // duplicate DROP rules below position 1 without leaving INPUT open.
+        dedup_input_drop_keep_top("ip6tables", &cfg.wg_interface).await;
         run_iptables(
             "ip6tables",
             &[
@@ -1042,26 +1060,28 @@ async fn enable_forwarding_and_nat(
         .await
         .map_err(|err| format!("failed to install IPv6 INPUT ESTABLISHED rule: {err}"))?;
         if let Some(gw6) = gw_ip6 {
-            run_iptables(
-                "ip6tables",
-                &[
-                    "-I",
-                    "INPUT",
-                    "1",
-                    "-i",
-                    &cfg.wg_interface,
-                    "-d",
-                    gw6,
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    &pq_port,
-                    "-j",
-                    "ACCEPT",
-                ],
-            )
-            .await
-            .map_err(|err| format!("failed to install IPv6 PQ PSK INPUT rule: {err}"))?;
+            if should_open_pq_psk_firewall_port(cfg) {
+                run_iptables(
+                    "ip6tables",
+                    &[
+                        "-I",
+                        "INPUT",
+                        "1",
+                        "-i",
+                        &cfg.wg_interface,
+                        "-d",
+                        gw6,
+                        "-p",
+                        "tcp",
+                        "--dport",
+                        &pq_port,
+                        "-j",
+                        "ACCEPT",
+                    ],
+                )
+                .await
+                .map_err(|err| format!("failed to install IPv6 PQ PSK INPUT rule: {err}"))?;
+            }
             for port in &cfg.wg_allow_tcp_ports {
                 let port_str = port.to_string();
                 run_iptables(
@@ -1152,6 +1172,7 @@ pub async fn apply_peers(
     explicit_remove: &[RemovePeer],
 ) {
     let mut desired_set: HashSet<String> = HashSet::with_capacity(desired.len());
+    let mut seen_ips: HashSet<std::net::IpAddr> = HashSet::with_capacity(desired.len() * 2);
 
     for peer in desired {
         if !valid_wg_key(&peer.public_key) {
@@ -1167,6 +1188,11 @@ pub async fn apply_peers(
             eprintln!("WARN: skipping peer with invalid or out-of-range allowed_ips");
             continue;
         }
+        let peer_ips = extract_peer_allowed_addrs(allowed);
+        if peer_ips.iter().any(|ip| seen_ips.contains(ip)) {
+            eprintln!("WARN: skipping peer with duplicate/overlapping allowed_ips in snapshot");
+            continue;
+        }
         if let Some(ref psk) = peer.preshared_key
             && !psk.is_empty()
             && !valid_wg_key(psk)
@@ -1175,6 +1201,9 @@ pub async fn apply_peers(
             continue;
         }
 
+        for ip in peer_ips {
+            seen_ips.insert(ip);
+        }
         desired_set.insert(peer.public_key.clone());
 
         let mut psk_guard: Option<SecretFd> = None;
@@ -1240,6 +1269,204 @@ pub async fn remove_peers(wg_interface: &str, removals: &[RemovePeer]) {
             let _ = run_cmd("wg", &["set", wg_interface, "peer", key, "remove"]).await;
         }
     }
+}
+
+pub fn should_open_pq_psk_firewall_port(cfg: &Config) -> bool {
+    cfg.pq_psk_enabled && cfg.pq_psk_port > 0
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct WgDumpPeer {
+    pub public_key: String,
+    pub preshared_key: Option<Zeroizing<String>>,
+    pub endpoint: Option<String>,
+    pub allowed_ips: String,
+    pub latest_handshake: u64,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+    pub persistent_keepalive: Option<String>,
+}
+
+impl std::fmt::Debug for WgDumpPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgDumpPeer")
+            .field("public_key", &self.public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("latest_handshake", &self.latest_handshake)
+            .field("bytes_received", &self.bytes_received)
+            .field("bytes_sent", &self.bytes_sent)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .finish()
+    }
+}
+
+pub async fn read_wg_dump_full(wg_interface: &str) -> Vec<WgDumpPeer> {
+    let Ok(out) = Command::new("wg")
+        .args(["show", wg_interface, "dump"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_wg_dump_full(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_wg_dump_full(dump: &str) -> Vec<WgDumpPeer> {
+    let mut out = Vec::new();
+    for line in dump.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 7 || cols[0].is_empty() {
+            continue;
+        }
+        let Ok(rx) = cols[5].parse::<u64>() else {
+            continue;
+        };
+        let Ok(tx) = cols[6].parse::<u64>() else {
+            continue;
+        };
+        let psk = match cols[1].trim() {
+            "" | "(none)" => None,
+            val if valid_wg_key(val) => Some(Zeroizing::new(val.to_string())),
+            _ => None,
+        };
+        let endpoint = match cols[2].trim() {
+            "" | "(none)" => None,
+            val => Some(val.to_string()),
+        };
+        let allowed_ips = cols[3].trim().to_string();
+        let latest_handshake = cols[4].parse::<u64>().unwrap_or(0);
+        let persistent_keepalive = cols.get(7).and_then(|v| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed == "off" {
+                None
+            } else if trimmed.parse::<u16>().is_ok() {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        });
+        out.push(WgDumpPeer {
+            public_key: cols[0].to_string(),
+            preshared_key: psk,
+            endpoint,
+            allowed_ips,
+            latest_handshake,
+            bytes_received: rx,
+            bytes_sent: tx,
+            persistent_keepalive,
+        });
+    }
+    out
+}
+
+pub fn select_idle_peers_to_scrub(
+    peers: &[WgDumpPeer],
+    now_unix: u64,
+    idle_threshold_secs: u64,
+) -> Vec<&WgDumpPeer> {
+    peers
+        .iter()
+        .filter(|peer| {
+            peer.endpoint.is_some()
+                && valid_wg_key(&peer.public_key)
+                && valid_peer_allowed_ips(&peer.allowed_ips)
+                && now_unix.saturating_sub(peer.latest_handshake) > idle_threshold_secs
+        })
+        .collect()
+}
+
+fn build_wg_reapply_scrubbed_peer_args(
+    wg_interface: &str,
+    peer: &WgDumpPeer,
+    psk_path: Option<&str>,
+) -> Vec<String> {
+    let keepalive = peer.persistent_keepalive.as_deref().unwrap_or("25");
+    vec![
+        "set".to_string(),
+        wg_interface.to_string(),
+        "peer".to_string(),
+        peer.public_key.clone(),
+        "allowed-ips".to_string(),
+        peer.allowed_ips.clone(),
+        "persistent-keepalive".to_string(),
+        keepalive.to_string(),
+        "preshared-key".to_string(),
+        psk_path.unwrap_or("/dev/null").to_string(),
+    ]
+}
+
+/// Scrubs kernel-cached WireGuard client endpoints (source IP:port) for peers
+/// idle longer than `idle_threshold_secs` by removing and immediately
+/// re-applying each idle peer without an `endpoint` argument.
+pub async fn scrub_idle_peer_endpoints(
+    wg_interface: &str,
+    now_unix: u64,
+    idle_threshold_secs: u64,
+) -> usize {
+    let peers = read_wg_dump_full(wg_interface).await;
+    let idle = select_idle_peers_to_scrub(&peers, now_unix, idle_threshold_secs);
+    let mut scrubbed = 0usize;
+
+    for peer in idle {
+        let mut psk_guard: Option<SecretFd> = None;
+        let psk_path = if let Some(ref psk) = peer.preshared_key {
+            let mut secret = Zeroizing::new(Vec::with_capacity(psk.len() + 1));
+            secret.extend_from_slice(psk.as_bytes());
+            secret.push(b'\n');
+            match SecretFd::new("maid-wg-scrub-psk", &secret) {
+                Ok(fd) => {
+                    let path = fd.child_stdin_path();
+                    psk_guard = Some(fd);
+                    Some(path)
+                }
+                Err(err) => {
+                    eprintln!("WARN: failed to prepare PSK memfd for idle endpoint scrub: {err}");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(err) = run_cmd(
+            "wg",
+            &["set", wg_interface, "peer", &peer.public_key, "remove"],
+        )
+        .await
+        {
+            eprintln!("WARN: failed to remove idle peer during endpoint scrub ({err})");
+            drop(psk_guard);
+            continue;
+        }
+
+        let args = build_wg_reapply_scrubbed_peer_args(wg_interface, peer, psk_path.as_deref());
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let reapply_res = if let Some(ref fd) = psk_guard {
+            run_cmd_with_secret_stdin("wg", &arg_refs, fd).await
+        } else {
+            run_cmd("wg", &arg_refs).await
+        };
+        drop(psk_guard);
+
+        match reapply_res {
+            Ok(()) => scrubbed += 1,
+            Err(err) => {
+                eprintln!("WARN: failed to re-apply peer after idle endpoint scrub ({err})");
+            }
+        }
+    }
+
+    scrubbed
 }
 
 pub async fn read_wg_dump(wg_interface: &str) -> Vec<PeerStatReport> {
@@ -1629,24 +1856,125 @@ async fn install_wg_forward_isolation(bin: &str, wg_iface: &str) -> Result<(), S
     ensure_rule_bottom(bin, "FORWARD", &catchall).await
 }
 
+/// Parses `iptables -S INPUT` / `ip6tables -S INPUT` output and returns the
+/// 1-based rule indices of duplicate `-A INPUT -i <iface> -j DROP` entries
+/// after the first occurrence, sorted descending so deleting by index never
+/// shifts earlier indices or drops the topmost DROP guard.
+fn parse_duplicate_input_drop_line_numbers(rules_output: &str, iface: &str) -> Vec<usize> {
+    let mut rule_num = 0usize;
+    let mut found_first = false;
+    let mut duplicates = Vec::new();
+    let expected = format!("-A INPUT -i {iface} -j DROP");
+    for line in rules_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("-A INPUT ") {
+            continue;
+        }
+        rule_num += 1;
+        if trimmed == expected {
+            if found_first {
+                duplicates.push(rule_num);
+            } else {
+                found_first = true;
+            }
+        }
+    }
+    duplicates.reverse();
+    duplicates
+}
+
+async fn dedup_input_drop_keep_top(bin: &str, iface: &str) {
+    if let Ok(out) = Command::new(bin)
+        .args(["-w", "5", "-S", "INPUT"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        && out.status.success()
+    {
+        let dups =
+            parse_duplicate_input_drop_line_numbers(&String::from_utf8_lossy(&out.stdout), iface);
+        for num in dups {
+            let num_s = num.to_string();
+            let _ = run_iptables(bin, &["-D", "INPUT", &num_s]).await;
+        }
+    }
+}
+
+fn extract_peer_allowed_addrs(allowed: &str) -> Vec<std::net::IpAddr> {
+    let mut addrs = Vec::new();
+    for item in allowed.split(',') {
+        let trimmed = item.trim();
+        if let Some((ip, _)) = parse_ipv4_cidr(trimmed) {
+            addrs.push(std::net::IpAddr::V4(ip));
+        } else if let Some((ip, _)) = parse_ipv6_cidr(trimmed) {
+            addrs.push(std::net::IpAddr::V6(ip));
+        }
+    }
+    addrs
+}
+
+/// Derives the exit trunk's IPv4 /24 gateway (`x.y.z.1/32`) from the entry
+/// node's trunk local address (`x.y.z.w/32`) so entry nodes can block routed
+/// clients from addressing the exit gateway directly over `wgt+`.
+fn trunk_gateway_ipv4_cidr(local_ip: &str) -> Option<String> {
+    let (ip, _) = parse_ipv4_cidr(local_ip.trim())?;
+    let oct = ip.octets();
+    Some(format!("{}.{}.{}.1/32", oct[0], oct[1], oct[2]))
+}
+
+/// Derives the exit trunk's IPv6 /64 gateway (`<64-bit-prefix>::1/128`) and
+/// subnet (`<64-bit-prefix>::/64`) from the entry node's trunk local IPv6.
+fn trunk_gateway_ipv6_subnet(local_ipv6: &str) -> Option<String> {
+    let (ip, _) = parse_ipv6_cidr(local_ipv6.trim())?;
+    let seg = ip.segments();
+    let net = Ipv6Addr::new(seg[0], seg[1], seg[2], seg[3], 0, 0, 0, 0);
+    Some(format!("{net}/64"))
+}
+
+fn trunk_pq_forward_drop_spec<'a>(wg_iface: &'a str, port_str: &'a str) -> Vec<&'a str> {
+    vec![
+        "-i", wg_iface, "-o", "wgt+", "-p", "tcp", "--dport", port_str, "-j", "DROP",
+    ]
+}
+
+async fn install_entry_trunk_pq_guard(
+    bin: &str,
+    wg_iface: &str,
+    pq_port: u16,
+) -> Result<(), String> {
+    let mut ports = vec![51_821u16];
+    if pq_port != 51_821 {
+        ports.push(pq_port);
+    }
+    for port in ports {
+        let port_str = port.to_string();
+        let spec = trunk_pq_forward_drop_spec(wg_iface, &port_str);
+        let mut del = Vec::with_capacity(2 + spec.len());
+        del.push("-D");
+        del.push("FORWARD");
+        del.extend_from_slice(&spec);
+        flush_iptables_rule(bin, &del).await;
+
+        let mut ins = Vec::with_capacity(3 + spec.len());
+        ins.push("-I");
+        ins.push("FORWARD");
+        ins.push("1");
+        ins.extend_from_slice(&spec);
+        run_iptables(bin, &ins).await.map_err(|err| {
+            format!("failed to install {bin} FORWARD PQ guard on wgt+ port {port_str}: {err}")
+        })?;
+    }
+    Ok(())
+}
+
 /// Installs `INPUT` isolation on `wgt+` (`RELATED,ESTABLISHED` ACCEPT then DROP)
-/// and trailing `FORWARD` catch-all `-i wgt+ -j DROP`.
+/// and trailing `FORWARD` catch-all `-i wgt+ -j DROP`, with zero fail-open window.
 async fn install_entry_trunk_isolation(bin: &str) -> Result<(), String> {
     let in_drop = trunk_input_drop_spec();
     let in_estab = trunk_input_established_spec();
 
-    let mut del_drop = Vec::with_capacity(2 + in_drop.len());
-    del_drop.push("-D");
-    del_drop.push("INPUT");
-    del_drop.extend_from_slice(&in_drop);
-    flush_iptables_rule(bin, &del_drop).await;
-
-    let mut del_estab = Vec::with_capacity(2 + in_estab.len());
-    del_estab.push("-D");
-    del_estab.push("INPUT");
-    del_estab.extend_from_slice(&in_estab);
-    flush_iptables_rule(bin, &del_estab).await;
-
+    // Insert DROP at position 1 first so INPUT on wgt+ never opens during rebuild.
     let mut ins_drop = Vec::with_capacity(3 + in_drop.len());
     ins_drop.push("-I");
     ins_drop.push("INPUT");
@@ -1655,6 +1983,14 @@ async fn install_entry_trunk_isolation(bin: &str) -> Result<(), String> {
     run_iptables(bin, &ins_drop)
         .await
         .map_err(|err| format!("failed to install {bin} INPUT DROP on wgt+: {err}"))?;
+
+    let mut del_estab = Vec::with_capacity(2 + in_estab.len());
+    del_estab.push("-D");
+    del_estab.push("INPUT");
+    del_estab.extend_from_slice(&in_estab);
+    flush_iptables_rule(bin, &del_estab).await;
+
+    dedup_input_drop_keep_top(bin, "wgt+").await;
 
     let mut ins_estab = Vec::with_capacity(3 + in_estab.len());
     ins_estab.push("-I");
@@ -1667,6 +2003,50 @@ async fn install_entry_trunk_isolation(bin: &str) -> Result<(), String> {
 
     let fwd_drop = trunk_forward_catchall_drop_spec();
     ensure_rule_bottom(bin, "FORWARD", &fwd_drop).await
+}
+
+/// Parses `ip rule show` / `ip -6 rule show` output and returns stale per-peer
+/// pref-1000 policy routing rules `(source_selector, table_id)` whose
+/// `(canonical_ip, table_id)` pair is no longer in `desired_rules`.
+fn parse_stale_trunk_peer_rules(
+    rule_output: &str,
+    desired_rules: &HashSet<(std::net::IpAddr, u32)>,
+) -> Vec<(String, u32)> {
+    let mut stale = Vec::new();
+    let mut seen: HashSet<(std::net::IpAddr, u32)> = HashSet::new();
+    for line in rule_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("1000:") {
+            continue;
+        }
+        let mut from_token: Option<&str> = None;
+        let mut lookup_table: Option<u32> = None;
+        let mut tokens = trimmed.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "from" {
+                from_token = tokens.next();
+            } else if tok == "lookup"
+                && let Some(tbl_str) = tokens.next()
+                && let Ok(tbl) = tbl_str.parse::<u32>()
+            {
+                lookup_table = Some(tbl);
+            }
+        }
+        let (Some(src), Some(tbl)) = (from_token, lookup_table) else {
+            continue;
+        };
+        if !(1000..21_000).contains(&tbl) {
+            continue;
+        }
+        let ip_part = src.split('/').next().unwrap_or(src);
+        let Ok(ip) = ip_part.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        if !desired_rules.contains(&(ip, tbl)) && seen.insert((ip, tbl)) {
+            stale.push((src.to_string(), tbl));
+        }
+    }
+    stale
 }
 
 /// Parses `ip rule show` / `ip -6 rule show` output and returns stale trunk
@@ -1823,9 +2203,8 @@ pub fn valid_trunk_local_ipv4(cidr: &str) -> bool {
     let o = ip.octets();
     // Allow strictly private / CGNAT point-to-point trunk ranges, excluding
     // 100.64.0.0/16 (Elektrine wg-mesh control plane) and 127.0.0.0/8.
-    let is_rfc1918 = o[0] == 10
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168);
+    let is_rfc1918 =
+        o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168);
     let is_non_mesh_cgnat = o[0] == 100 && (64..=127).contains(&o[1]) && o[1] != 64;
     is_rfc1918 || is_non_mesh_cgnat
 }
@@ -1862,10 +2241,8 @@ async fn resolve_safe_trunk_endpoint(endpoint: &str) -> Option<String> {
         }
         return Some(std::net::SocketAddr::new(ip, port).to_string());
     }
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .ok()?
-        .collect();
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((host, port)).await.ok()?.collect();
     if addrs.is_empty() || addrs.iter().any(|a| is_forbidden_trunk_ip(a.ip())) {
         return None;
     }
@@ -1937,16 +2314,49 @@ pub async fn sync_entry_trunks(
             continue;
         }
 
+        // Prune any stale peer public keys left on this trunk interface after
+        // an exit node rotated its ephemeral WireGuard key.
+        if let Ok(out) = Command::new("wg")
+            .args(["show", &iface, "peers"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let pk = line.trim();
+                if !pk.is_empty() && pk != trunk.public_key && valid_wg_key(pk) {
+                    let _ = run_cmd("wg", &["set", &iface, "peer", pk, "remove"]).await;
+                }
+            }
+        }
+
         let _ = run_cmd(
             "ip",
-            &["address", "replace", &trunk.local_ip, "dev", &iface, "noprefixroute"],
+            &[
+                "address",
+                "replace",
+                &trunk.local_ip,
+                "dev",
+                &iface,
+                "noprefixroute",
+            ],
         )
         .await;
         let has_valid_v6 = match trunk.local_ipv6.as_deref() {
             Some(v6) if valid_trunk_local_ipv6(v6) => {
                 let _ = run_cmd(
                     "ip",
-                    &["-6", "address", "replace", v6, "dev", &iface, "noprefixroute"],
+                    &[
+                        "-6",
+                        "address",
+                        "replace",
+                        v6,
+                        "dev",
+                        &iface,
+                        "noprefixroute",
+                    ],
                 )
                 .await;
                 true
@@ -1961,7 +2371,9 @@ pub async fn sync_entry_trunks(
         let table = trunk_routing_table(trunk.exit_server_id).to_string();
         let _ = run_cmd(
             "ip",
-            &["route", "replace", "default", "dev", &iface, "table", &table],
+            &[
+                "route", "replace", "default", "dev", &iface, "table", &table,
+            ],
         )
         .await;
         if has_valid_v6 {
@@ -1972,6 +2384,33 @@ pub async fn sync_entry_trunks(
                 ],
             )
             .await;
+        }
+
+        // Block routed clients on wg0 from reaching the exit trunk's gateway or
+        // internal subnet over this trunk interface (defense in depth for
+        // EphemeralPQ and exit host services).
+        if let Some(gw4) = trunk_gateway_ipv4_cidr(&trunk.local_ip) {
+            let spec = [
+                "-i",
+                &cfg.wg_interface,
+                "-o",
+                &iface,
+                "-d",
+                &gw4,
+                "-j",
+                "DROP",
+            ];
+            let mut del = Vec::with_capacity(2 + spec.len());
+            del.push("-D");
+            del.push("FORWARD");
+            del.extend_from_slice(&spec);
+            flush_iptables_rule("iptables", &del).await;
+            let mut ins = Vec::with_capacity(3 + spec.len());
+            ins.push("-I");
+            ins.push("FORWARD");
+            ins.push("1");
+            ins.extend_from_slice(&spec);
+            let _ = run_iptables("iptables", &ins).await;
         }
 
         let nat_check = masquerade_args("-C", client_range, &iface);
@@ -2009,6 +2448,31 @@ pub async fn sync_entry_trunks(
             && has_valid_v6
             && cmd_exists("ip6tables")
         {
+            if let Some(trunk_v6) = trunk.local_ipv6.as_deref()
+                && let Some(gw6_subnet) = trunk_gateway_ipv6_subnet(trunk_v6)
+            {
+                let spec = [
+                    "-i",
+                    &cfg.wg_interface,
+                    "-o",
+                    &iface,
+                    "-d",
+                    &gw6_subnet,
+                    "-j",
+                    "DROP",
+                ];
+                let mut del = Vec::with_capacity(2 + spec.len());
+                del.push("-D");
+                del.push("FORWARD");
+                del.extend_from_slice(&spec);
+                flush_iptables_rule("ip6tables", &del).await;
+                let mut ins = Vec::with_capacity(3 + spec.len());
+                ins.push("-I");
+                ins.push("FORWARD");
+                ins.push("1");
+                ins.extend_from_slice(&spec);
+                let _ = run_iptables("ip6tables", &ins).await;
+            }
             let nat6_check = masquerade_args("-C", v6_net, &iface);
             if run_iptables("ip6tables", &nat6_check).await.is_err() {
                 let nat6_add = masquerade_args("-A", v6_net, &iface);
@@ -2050,7 +2514,10 @@ pub async fn sync_entry_trunks(
         .collect();
     let has_ip6tables = cmd_exists("ip6tables");
 
-    if let Ok(out) = Command::new("ip").args(["-o", "link", "show"]).output().await
+    if let Ok(out) = Command::new("ip")
+        .args(["-o", "link", "show"])
+        .output()
+        .await
         && out.status.success()
     {
         let link_out = String::from_utf8_lossy(&out.stdout);
@@ -2065,8 +2532,14 @@ pub async fn sync_entry_trunks(
             {
                 let table = trunk_routing_table(exit_id).to_string();
                 let _ = run_cmd("ip", &["link", "del", "dev", name]).await;
-                while run_cmd("ip", &["rule", "del", "lookup", &table]).await.is_ok() {}
-                while run_cmd("ip", &["-6", "rule", "del", "lookup", &table]).await.is_ok() {}
+                while run_cmd("ip", &["rule", "del", "lookup", &table])
+                    .await
+                    .is_ok()
+                {}
+                while run_cmd("ip", &["-6", "rule", "del", "lookup", &table])
+                    .await
+                    .is_ok()
+                {}
                 let _ = run_cmd("ip", &["route", "flush", "table", &table]).await;
                 let _ = run_cmd("ip", &["-6", "route", "flush", "table", &table]).await;
 
@@ -2089,8 +2562,49 @@ pub async fn sync_entry_trunks(
         }
     }
 
-    // Sweep any leftover pref-1000 policy routing rules referencing inactive trunk tables.
-    for family_flag in [None, Some("-6")] {
+    // Build desired per-peer policy routing rules for active exit trunks so
+    // stale rules for disconnected peers or peers switched to direct mode are
+    // pruned even when their former exit trunk remains active for other peers.
+    let mut desired_v4_rules: HashSet<(std::net::IpAddr, u32)> = HashSet::new();
+    let mut desired_v6_rules: HashSet<(std::net::IpAddr, u32)> = HashSet::new();
+    let mut to_install_v4: Vec<(String, String)> = Vec::new();
+    let mut to_install_v6: Vec<(String, String)> = Vec::new();
+    for peer in peers {
+        let Some(exit_id) = peer.exit_server_id else {
+            continue;
+        };
+        if !active_tables.contains(&exit_id) {
+            continue;
+        }
+        let table_id = trunk_routing_table(exit_id);
+        let table = table_id.to_string();
+        if let Some(ref allowed) = peer.peer_allowed_ips {
+            // Strictly enforce that every routed peer IP lies inside the configured
+            // WireGuard client subnet(s) so the control plane can never inject a
+            // policy route (`ip rule from <host_ip>/32`) hijacking host traffic.
+            if !valid_peer_allowed_ips_for_ranges(allowed, client_range, client_v6_net) {
+                eprintln!(
+                    "WARN: refusing trunk policy route for out-of-range peer_allowed_ips={allowed}"
+                );
+                continue;
+            }
+            for item in allowed.split(',') {
+                let trimmed = item.trim();
+                if let Some((ip4, 32)) = parse_ipv4_cidr(trimmed) {
+                    desired_v4_rules.insert((std::net::IpAddr::V4(ip4), table_id));
+                    to_install_v4.push((trimmed.to_string(), table.clone()));
+                } else if let Some((ip6, 128)) = parse_ipv6_cidr(trimmed) {
+                    desired_v6_rules.insert((std::net::IpAddr::V6(ip6), table_id));
+                    to_install_v6.push((trimmed.to_string(), table.clone()));
+                }
+            }
+        }
+    }
+
+    // Sweep leftover pref-1000 policy routing rules: both inactive trunk tables
+    // and individual peer rules whose (ip, table) pair is no longer active.
+    for (family_flag, desired_rules) in [(None, &desired_v4_rules), (Some("-6"), &desired_v6_rules)]
+    {
         let mut cmd = Command::new("ip");
         if let Some(flag) = family_flag {
             cmd.arg(flag);
@@ -2098,10 +2612,8 @@ pub async fn sync_entry_trunks(
         if let Ok(out) = cmd.args(["rule", "show"]).output().await
             && out.status.success()
         {
-            let stale_tables = parse_stale_trunk_rule_tables(
-                &String::from_utf8_lossy(&out.stdout),
-                &active_routing_tables,
-            );
+            let rule_text = String::from_utf8_lossy(&out.stdout);
+            let stale_tables = parse_stale_trunk_rule_tables(&rule_text, &active_routing_tables);
             for tbl in stale_tables {
                 let tbl_s = tbl.to_string();
                 if let Some(flag) = family_flag {
@@ -2118,56 +2630,64 @@ pub async fn sync_entry_trunks(
                     let _ = run_cmd("ip", &["route", "flush", "table", &tbl_s]).await;
                 }
             }
-        }
-    }
-
-    // Re-anchor INPUT wgt+ isolation and trailing FORWARD catch-all DROP rules
-    // (`-i wg0 -j DROP`, `-i wgt+ -j DROP`) AFTER all active per-trunk ACCEPT rules.
-    let _ = install_wg_forward_isolation("iptables", &cfg.wg_interface).await;
-    let _ = install_entry_trunk_isolation("iptables").await;
-    if has_ip6tables {
-        let _ = install_wg_forward_isolation("ip6tables", &cfg.wg_interface).await;
-        let _ = install_entry_trunk_isolation("ip6tables").await;
-    }
-
-    for peer in peers {
-        let Some(exit_id) = peer.exit_server_id else {
-            continue;
-        };
-        if !active_tables.contains(&exit_id) {
-            continue;
-        }
-        let table = trunk_routing_table(exit_id).to_string();
-        if let Some(ref allowed) = peer.peer_allowed_ips {
-            // Strictly enforce that every routed peer IP lies inside the configured
-            // WireGuard client subnet(s) so the control plane can never inject a
-            // policy route (`ip rule from <host_ip>/32`) hijacking host traffic.
-            if !valid_peer_allowed_ips_for_ranges(allowed, client_range, client_v6_net) {
-                eprintln!(
-                    "WARN: refusing trunk policy route for out-of-range peer_allowed_ips={allowed}"
-                );
-                continue;
-            }
-            for item in allowed.split(',') {
-                if parse_ipv4_cidr(item).is_some_and(|(_, p)| p == 32) {
-                    let _ = run_cmd("ip", &["rule", "del", "from", item]).await;
-                    let _ = run_cmd(
-                        "ip",
-                        &["rule", "add", "from", item, "lookup", &table, "pref", "1000"],
-                    )
-                    .await;
-                } else if parse_ipv6_cidr(item).is_some_and(|(_, p)| p == 128) {
-                    let _ = run_cmd("ip", &["-6", "rule", "del", "from", item]).await;
-                    let _ = run_cmd(
+            let stale_peer_rules = parse_stale_trunk_peer_rules(&rule_text, desired_rules);
+            for (src, tbl) in stale_peer_rules {
+                let tbl_s = tbl.to_string();
+                if let Some(flag) = family_flag {
+                    while run_cmd(
                         "ip",
                         &[
-                            "-6", "rule", "add", "from", item, "lookup", &table, "pref", "1000",
+                            flag, "rule", "del", "from", &src, "lookup", &tbl_s, "pref", "1000",
                         ],
                     )
-                    .await;
+                    .await
+                    .is_ok()
+                    {}
+                } else {
+                    while run_cmd(
+                        "ip",
+                        &[
+                            "rule", "del", "from", &src, "lookup", &tbl_s, "pref", "1000",
+                        ],
+                    )
+                    .await
+                    .is_ok()
+                    {}
                 }
             }
         }
+    }
+
+    // Re-anchor INPUT wgt+ isolation, wg0->wgt+ EphemeralPQ port DROP, and
+    // trailing FORWARD catch-all DROP rules AFTER all active per-trunk ACCEPT rules.
+    let _ = install_wg_forward_isolation("iptables", &cfg.wg_interface).await;
+    let _ = install_entry_trunk_isolation("iptables").await;
+    let _ = install_entry_trunk_pq_guard("iptables", &cfg.wg_interface, cfg.pq_psk_port).await;
+    if has_ip6tables {
+        let _ = install_wg_forward_isolation("ip6tables", &cfg.wg_interface).await;
+        let _ = install_entry_trunk_isolation("ip6tables").await;
+        let _ = install_entry_trunk_pq_guard("ip6tables", &cfg.wg_interface, cfg.pq_psk_port).await;
+    }
+
+    for (item, table) in to_install_v4 {
+        let _ = run_cmd("ip", &["rule", "del", "from", &item]).await;
+        let _ = run_cmd(
+            "ip",
+            &[
+                "rule", "add", "from", &item, "lookup", &table, "pref", "1000",
+            ],
+        )
+        .await;
+    }
+    for (item, table) in to_install_v6 {
+        let _ = run_cmd("ip", &["-6", "rule", "del", "from", &item]).await;
+        let _ = run_cmd(
+            "ip",
+            &[
+                "-6", "rule", "add", "from", &item, "lookup", &table, "pref", "1000",
+            ],
+        )
+        .await;
     }
 }
 
@@ -2472,5 +2992,172 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t(none)\t(none)\t10.8.0.3/32\t0\t0\
         active.insert(1042u32);
         let stale = parse_stale_trunk_rule_tables(rule_dump, &active);
         assert_eq!(stale, vec![1099]);
+    }
+
+    #[test]
+    fn duplicate_input_drop_dedup_keeps_top_rule_and_deletes_bottom_up() {
+        let rules = "\
+-P INPUT ACCEPT
+-A INPUT -i wg0 -j DROP
+-A INPUT -i eth0 -p tcp --dport 22 -j ACCEPT
+-A INPUT -i wg0 -j DROP
+-A INPUT -i wg0 -j DROP
+";
+        // Rule 1 is the fresh top DROP guard; rules 3 and 4 are stale duplicates.
+        assert_eq!(
+            parse_duplicate_input_drop_line_numbers(rules, "wg0"),
+            vec![4, 3]
+        );
+        assert_eq!(
+            parse_duplicate_input_drop_line_numbers(rules, "wgt+"),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn trunk_pq_guard_and_gateway_derivation_and_stale_peer_rules() {
+        assert_eq!(
+            trunk_pq_forward_drop_spec("wg0", "51821"),
+            vec![
+                "-i", "wg0", "-o", "wgt+", "-p", "tcp", "--dport", "51821", "-j", "DROP"
+            ]
+        );
+        assert_eq!(
+            trunk_gateway_ipv4_cidr("10.8.77.240/32").as_deref(),
+            Some("10.8.77.1/32")
+        );
+        assert_eq!(
+            trunk_gateway_ipv6_subnet("2001:db8:cafe:1::f0/128").as_deref(),
+            Some("2001:db8:cafe:1::/64")
+        );
+
+        let v4_dump = "\
+0:\tfrom all lookup local
+1000:\tfrom 10.8.0.2 lookup 1042
+1000:\tfrom 10.8.0.3 lookup 1042
+1000:\tfrom 10.8.0.4/32 lookup 1042
+2000:\tfrom 10.8.0.9 lookup 1042
+32766:\tfrom all lookup main
+";
+        let mut desired_v4: HashSet<(std::net::IpAddr, u32)> = HashSet::new();
+        desired_v4.insert((std::net::IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2)), 1042));
+        let stale_v4 = parse_stale_trunk_peer_rules(v4_dump, &desired_v4);
+        assert_eq!(
+            stale_v4,
+            vec![
+                ("10.8.0.3".to_string(), 1042),
+                ("10.8.0.4/32".to_string(), 1042),
+            ]
+        );
+
+        let v6_dump = "\
+1000:\tfrom fd42::2 lookup 1042
+1000:\tfrom fd42::3/128 lookup 1042
+";
+        let mut desired_v6: HashSet<(std::net::IpAddr, u32)> = HashSet::new();
+        desired_v6.insert((
+            std::net::IpAddr::V6("fd42::2".parse::<Ipv6Addr>().unwrap()),
+            1042,
+        ));
+        let stale_v6 = parse_stale_trunk_peer_rules(v6_dump, &desired_v6);
+        assert_eq!(stale_v6, vec![("fd42::3/128".to_string(), 1042)]);
+    }
+
+    #[test]
+    fn parse_wg_dump_full_and_select_idle_peers_to_scrub() {
+        let psk = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=";
+        let dump = format!(
+            "ifacepriv\tifacepub\t51820\toff\n\
+             AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t{psk}\t203.0.113.10:51820\t10.8.0.2/32\t1700000000\t100\t200\t25\n\
+             BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t(none)\t203.0.113.11:51820\t10.8.0.3/32\t1700000300\t50\t60\t25\n\
+             DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=\t(none)\t(none)\t10.8.0.4/32\t1700000000\t10\t20\t25\n\
+             EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA=\t(none)\t[2001:db8::9]:51820\t10.8.0.5/32\t0\t0\t0\toff\n"
+        );
+        let parsed = parse_wg_dump_full(&dump);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].endpoint.as_deref(), Some("203.0.113.10:51820"));
+        assert_eq!(
+            parsed[0].preshared_key.as_deref().map(String::as_str),
+            Some(psk)
+        );
+        let dbg = format!("{:?}", parsed[0]);
+        assert!(!dbg.contains(psk));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // At now = 1_700_000_350 with threshold 180:
+        // - peer A (age 350s, has endpoint): SCRUB
+        // - peer B (age 50s, active): KEEP
+        // - peer D (age 350s, endpoint already None): SKIP
+        // - peer E (hs 0, has endpoint): SCRUB
+        let to_scrub = select_idle_peers_to_scrub(&parsed, 1_700_000_350, 180);
+        let keys: Vec<&str> = to_scrub.iter().map(|p| p.public_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA=",
+            ]
+        );
+
+        let args = build_wg_reapply_scrubbed_peer_args("wg0", to_scrub[0], Some("/proc/self/fd/0"));
+        assert!(!args.iter().any(|a| a == "endpoint"));
+        assert_eq!(
+            args,
+            vec![
+                "set",
+                "wg0",
+                "peer",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "allowed-ips",
+                "10.8.0.2/32",
+                "persistent-keepalive",
+                "25",
+                "preshared-key",
+                "/proc/self/fd/0",
+            ]
+        );
+    }
+
+    #[test]
+    fn pq_psk_firewall_port_stays_closed_unless_listener_enabled() {
+        let mut cfg = Config {
+            control_plane_url: "https://example.com".to_string(),
+            fleet_registration_key: Zeroizing::new(String::new()),
+            node_name: "n1".to_string(),
+            node_location: "eu".to_string(),
+            node_country_code: None,
+            node_city: None,
+            public_ip: None,
+            endpoint_host: None,
+            endpoint_port: 51820,
+            wg_interface: "wg0".to_string(),
+            listen_port: 51820,
+            egress_interface: None,
+            egress_interface6: None,
+            manage_interface: true,
+            poll_interval_secs: 15,
+            enable_sse_push: true,
+            sse_stream_max_time_secs: 1800,
+            active_window_secs: 180,
+            ram_only: true,
+            attest_interval_secs: 300,
+            credentials_file: None,
+            state_dir: std::path::PathBuf::from("/run/elektrine-maid"),
+            wg_ipv6_supernet: "fd42:4d41:6964::/48".to_string(),
+            pq_psk_port: 51821,
+            pq_psk_enabled: false,
+            max_users: 100,
+            dns_filtering_relay: false,
+            send_peer_dns_header: false,
+            idle_scrub_threshold_secs: 180,
+            wg_allow_tcp_ports: Vec::new(),
+            node_mode: "exit".to_string(),
+            env_file: std::path::PathBuf::from("/etc/elektrine-maid-agent.env"),
+        };
+        assert!(!should_open_pq_psk_firewall_port(&cfg));
+        cfg.pq_psk_enabled = true;
+        assert!(should_open_pq_psk_firewall_port(&cfg));
+        cfg.pq_psk_port = 0;
+        assert!(!should_open_pq_psk_firewall_port(&cfg));
     }
 }

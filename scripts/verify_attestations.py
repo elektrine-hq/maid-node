@@ -1382,6 +1382,26 @@ def verify_head_against_checkpoint(
     return f"consistent({tree_size}->{cp_size})"
 
 
+def _select_latest_entries(entries: list[dict]) -> list[dict]:
+    """Select the newest entry (highest integer kt_position) per (kind, subject)."""
+
+    def _kt_pos(entry: dict) -> int:
+        raw = entry.get("kt_position")
+        if isinstance(raw, bool) or raw is None:
+            raise ValueError(f"entry missing integer kt_position: {entry.get('subject')!r}")
+        return int(raw)
+
+    ordered = sorted(entries, key=_kt_pos, reverse=True)
+    seen_subjects: set[tuple[str, str]] = set()
+    latest_entries: list[dict] = []
+    for entry in ordered:
+        key = (str(entry.get("kind") or ""), str(entry.get("subject") or "").lower())
+        if key not in seen_subjects:
+            seen_subjects.add(key)
+            latest_entries.append(entry)
+    return latest_entries
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify Elektrine KT and SEV-SNP attestations.")
     parser.add_argument("--base-url", default="https://elektrine.com")
@@ -1500,14 +1520,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if (args.latest or pinned_measurements) and not args.all_entries:
-        seen_subjects: set[tuple[str, str]] = set()
-        latest_entries: list[dict] = []
-        for entry in entries:
-            key = (str(entry.get("kind") or ""), str(entry.get("subject") or "").lower())
-            if key not in seen_subjects:
-                seen_subjects.add(key)
-                latest_entries.append(entry)
-        entries = latest_entries
+        try:
+            entries = _select_latest_entries(entries)
+        except (TypeError, ValueError) as exc:
+            print(f"FAIL: invalid kt_position in attestation log entries: {exc}", file=sys.stderr)
+            return 1
 
     kds_cache: dict = {}
     failures = 0
@@ -1566,6 +1583,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif entry.get("amd_sev_snp"):
                 raise ValueError("amd_sev_snp=true but sev_snp_report is missing")
+            elif pinned_measurements:
+                raise ValueError(
+                    "sev_snp_report is missing while --expected-measurement is required"
+                )
+            elif args.require_report_data_v2:
+                raise ValueError(
+                    "sev_snp_report is missing while --require-report-data-v2 is required"
+                )
             else:
                 sev_status = "none (No SEV-SNP)"
 

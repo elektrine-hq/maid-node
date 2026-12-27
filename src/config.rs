@@ -37,8 +37,11 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub wg_ipv6_supernet: String,
     pub pq_psk_port: u16,
+    pub pq_psk_enabled: bool,
     pub max_users: u64,
     pub dns_filtering_relay: bool,
+    pub send_peer_dns_header: bool,
+    pub idle_scrub_threshold_secs: u64,
     pub wg_allow_tcp_ports: Vec<u16>,
     pub node_mode: String,
     pub env_file: PathBuf,
@@ -78,8 +81,11 @@ impl fmt::Debug for Config {
             .field("state_dir", &self.state_dir)
             .field("wg_ipv6_supernet", &self.wg_ipv6_supernet)
             .field("pq_psk_port", &self.pq_psk_port)
+            .field("pq_psk_enabled", &self.pq_psk_enabled)
             .field("max_users", &self.max_users)
             .field("dns_filtering_relay", &self.dns_filtering_relay)
+            .field("send_peer_dns_header", &self.send_peer_dns_header)
+            .field("idle_scrub_threshold_secs", &self.idle_scrub_threshold_secs)
             .field("wg_allow_tcp_ports", &self.wg_allow_tcp_ports)
             .field("node_mode", &self.node_mode)
             .field("env_file", &self.env_file)
@@ -184,8 +190,13 @@ impl Config {
             .unwrap_or_else(|| "exit".to_string())
             .to_ascii_lowercase();
         if !matches!(node_mode.as_str(), "exit" | "entry") {
-            return Err(format!("invalid MAID_NODE_MODE: {node_mode:?} (expected exit or entry)"));
+            return Err(format!(
+                "invalid MAID_NODE_MODE: {node_mode:?} (expected exit or entry)"
+            ));
         }
+
+        let dns_filtering_relay = env_bool("DNS_FILTERING_RELAY", false);
+        let send_peer_dns_header = env_bool("MAID_SEND_PEER_DNS_HEADER", dns_filtering_relay);
 
         Ok(Self {
             control_plane_url,
@@ -215,8 +226,11 @@ impl Config {
             wg_ipv6_supernet: env_trimmed("MAID_WG_IPV6_SUPERNET")
                 .unwrap_or_else(|| "fd42:4d41:6964::/48".to_string()),
             pq_psk_port: env_u16("MAID_PQ_PSK_PORT", 51821)?,
+            pq_psk_enabled: env_bool("MAID_PQ_PSK_ENABLED", false),
             max_users: env_u64("MAID_AGENT_MAX_USERS", 100)?.max(1),
-            dns_filtering_relay: env_bool("DNS_FILTERING_RELAY", false),
+            dns_filtering_relay,
+            send_peer_dns_header,
+            idle_scrub_threshold_secs: env_u64("MAID_IDLE_SCRUB_THRESHOLD_SECS", 180)?.max(1),
             wg_allow_tcp_ports: parse_allow_tcp_ports(
                 env_trimmed("MAID_WG_ALLOW_TCP_PORTS").as_deref(),
             )?,
@@ -226,6 +240,10 @@ impl Config {
                     .unwrap_or_else(|| "/etc/elektrine-maid-agent.env".to_string()),
             ),
         })
+    }
+
+    pub fn advertises_dns_filtering_relay(&self) -> bool {
+        self.dns_filtering_relay && self.send_peer_dns_header
     }
 
     pub fn is_entry_mode(&self) -> bool {
@@ -623,10 +641,7 @@ mod tests {
             parse_credentials_env_pair(None, Some("only_key_no_id")).unwrap(),
             None
         );
-        assert_eq!(
-            parse_credentials_env_pair(Some("12"), None).unwrap(),
-            None
-        );
+        assert_eq!(parse_credentials_env_pair(Some("12"), None).unwrap(), None);
         assert_eq!(
             parse_credentials_env_pair(Some("42"), Some("uk_key_123")).unwrap(),
             Some(NodeCredentials {
@@ -741,8 +756,11 @@ mod tests {
             state_dir: dir.join("state"),
             wg_ipv6_supernet: "fd42:4d41:6964::/48".to_string(),
             pq_psk_port: 51821,
+            pq_psk_enabled: false,
             max_users: 100,
             dns_filtering_relay: false,
+            send_peer_dns_header: false,
+            idle_scrub_threshold_secs: 180,
             wg_allow_tcp_ports: Vec::new(),
             node_mode: "exit".to_string(),
             env_file: env_file.clone(),
@@ -770,7 +788,10 @@ mod tests {
     #[test]
     fn parse_allow_tcp_ports_validates_sorts_and_dedups() {
         assert_eq!(parse_allow_tcp_ports(None).unwrap(), Vec::<u16>::new());
-        assert_eq!(parse_allow_tcp_ports(Some("  ")).unwrap(), Vec::<u16>::new());
+        assert_eq!(
+            parse_allow_tcp_ports(Some("  ")).unwrap(),
+            Vec::<u16>::new()
+        );
         assert_eq!(
             parse_allow_tcp_ports(Some("8081, 1143, 1025, 8080, 1143")).unwrap(),
             vec![1025, 1143, 8080, 8081]

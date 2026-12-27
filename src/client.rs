@@ -20,6 +20,7 @@ pub struct ControlPlaneClient {
     http: reqwest::Client,
     sse_http: reqwest::Client,
     base_url: String,
+    send_peer_dns_header: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +229,13 @@ pub fn send_peer_dns_header_from_env() -> bool {
     is_opt_in_env_enabled(std::env::var("MAID_SEND_PEER_DNS_HEADER").ok().as_deref())
 }
 
+pub fn resolve_send_peer_dns_header(raw_env: Option<&str>, dns_filtering_relay: bool) -> bool {
+    match raw_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        None => dns_filtering_relay,
+    }
+}
+
 impl ControlPlaneClient {
     pub fn new(control_plane_url: &str) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -242,6 +250,7 @@ impl ControlPlaneClient {
             .https_only(true)
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("failed to build SSE HTTPS client: {e}"))?;
 
@@ -249,7 +258,17 @@ impl ControlPlaneClient {
             http,
             sse_http,
             base_url: control_plane_url.trim_end_matches('/').to_string(),
+            send_peer_dns_header: send_peer_dns_header_from_env(),
         })
+    }
+
+    pub fn with_send_peer_dns_header(mut self, enabled: bool) -> Self {
+        self.send_peer_dns_header = enabled;
+        self
+    }
+
+    pub fn send_peer_dns_header(&self) -> bool {
+        self.send_peer_dns_header
     }
 
     pub async fn detect_public_ip_echo(&self) -> Result<String, String> {
@@ -297,6 +316,10 @@ impl ControlPlaneClient {
             "public_key": params.wg_public_b64,
             "endpoint_host": endpoint_host,
             "endpoint_port": cfg.endpoint_port,
+            "features": {
+                "dns_filtering_relay": cfg.advertises_dns_filtering_relay(),
+                "peer_dns_header": cfg.send_peer_dns_header,
+            },
         });
         if let Some(obj) = body.as_object_mut() {
             if let Some(ref cc) = cfg.node_country_code {
@@ -425,10 +448,9 @@ impl ControlPlaneClient {
         }
         let body = read_bounded_bytes(resp, MAX_CONTROL_JSON_BYTES)
             .await
-            .unwrap_or_default();
-        let parsed = serde_json::from_slice::<StatsResponse>(&body).unwrap_or(StatsResponse {
-            remove_peers: vec![],
-        });
+            .map_err(|e| format!("stats response read failed: {e}"))?;
+        let parsed = serde_json::from_slice::<StatsResponse>(&body)
+            .map_err(|e| format!("stats response JSON parse failed: {e}"))?;
         Ok(parsed.remove_peers)
     }
 
@@ -439,6 +461,18 @@ impl ControlPlaneClient {
         load_score: f64,
         attestation: Option<JsonValue>,
     ) -> Result<(), String> {
+        self.post_heartbeat_with_features(creds, current_users, load_score, attestation, None)
+            .await
+    }
+
+    pub async fn post_heartbeat_with_features(
+        &self,
+        creds: &NodeCredentials,
+        current_users: usize,
+        load_score: f64,
+        attestation: Option<JsonValue>,
+        features: Option<JsonValue>,
+    ) -> Result<(), String> {
         let url = format!("{}/api/maid/{}/heartbeat", self.base_url, creds.server_id);
         let mut body = json!({
             "server_id": creds.server_id,
@@ -446,10 +480,13 @@ impl ControlPlaneClient {
             "status": "active",
             "load_score": load_score,
         });
-        if let Some(att) = attestation
-            && let Some(obj) = body.as_object_mut()
-        {
-            obj.insert("attestation".to_string(), att);
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(att) = attestation {
+                obj.insert("attestation".to_string(), att);
+            }
+            if let Some(feat) = features {
+                obj.insert("features".to_string(), feat);
+            }
         }
         let resp = self
             .http
@@ -480,7 +517,7 @@ impl ControlPlaneClient {
             .bearer_auth(creds.api_key.as_str())
             .header("Content-Type", "application/dns-message")
             .header("Accept", "application/dns-message");
-        if send_peer_dns_header_from_env() {
+        if self.send_peer_dns_header {
             req = req.header("X-Elektrine-Peer", peer_ip.to_string());
         }
         let resp = req.body(packet.to_vec()).send().await.ok()?;
@@ -527,7 +564,12 @@ impl ControlPlaneClient {
                         return Some(false);
                     }
                     let mut line_buf = Vec::with_capacity(256);
-                    while let Ok(Some(chunk)) = resp.chunk().await {
+                    // Control plane emits SSE keepalives every 25s; time out stalled streams
+                    // after 90s without a chunk so dropped connections reconnect promptly.
+                    const SSE_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(90);
+                    while let Ok(Ok(Some(chunk))) =
+                        tokio::time::timeout(SSE_CHUNK_READ_TIMEOUT, resp.chunk()).await
+                    {
                         for &b in &chunk {
                             if b == b'\n' {
                                 let line = String::from_utf8_lossy(&line_buf);
@@ -615,6 +657,23 @@ mod tests {
     }
 
     #[test]
+    fn resolve_send_peer_dns_header_defaults_to_dns_filtering_relay() {
+        assert!(!resolve_send_peer_dns_header(None, false));
+        assert!(resolve_send_peer_dns_header(None, true));
+        assert!(!resolve_send_peer_dns_header(Some("0"), true));
+        assert!(!resolve_send_peer_dns_header(Some("false"), true));
+        assert!(resolve_send_peer_dns_header(Some("1"), false));
+        assert!(resolve_send_peer_dns_header(Some("true"), false));
+
+        let client = ControlPlaneClient::new("https://elektrine.com")
+            .unwrap()
+            .with_send_peer_dns_header(true);
+        assert!(client.send_peer_dns_header());
+        let client_off = client.with_send_peer_dns_header(false);
+        assert!(!client_off.send_peer_dns_header());
+    }
+
+    #[test]
     fn desired_peer_zeroizes_and_redacts_preshared_key_in_debug() {
         let psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let json = serde_json::json!({
@@ -627,7 +686,13 @@ mod tests {
         let peer: DesiredPeer = serde_json::from_value(json).unwrap();
         assert_eq!(peer.preshared_key.as_deref().map(String::as_str), Some(psk));
         let dbg = format!("{peer:?}");
-        assert!(!dbg.contains(psk), "Debug output leaked preshared_key: {dbg}");
-        assert!(dbg.contains("[REDACTED]"), "expected redacted marker in {dbg}");
+        assert!(
+            !dbg.contains(psk),
+            "Debug output leaked preshared_key: {dbg}"
+        );
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "expected redacted marker in {dbg}"
+        );
     }
 }

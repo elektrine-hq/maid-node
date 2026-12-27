@@ -21,13 +21,33 @@ pub const FORBIDDEN_SHELL_PATHS: &[&str] = &[
     "/usr/sbin/rshd",
     "/usr/sbin/in.rshd",
     "/usr/bin/sudo",
+    "/usr/bin/doas",
     "/bin/su",
     "/usr/bin/su",
     "/bin/login",
     "/usr/bin/login",
     "/sbin/agetty",
     "/usr/sbin/agetty",
+    "/usr/bin/gdb",
+    "/usr/bin/strace",
+    "/usr/bin/ltrace",
+    "/usr/bin/tcpdump",
+    "/usr/sbin/tcpdump",
+    "/bin/nc",
+    "/usr/bin/nc",
+    "/usr/bin/ncat",
+    "/usr/bin/socat",
+    "/usr/bin/scp",
+    "/usr/bin/sftp",
+    "/usr/sbin/rsyslogd",
+    "/usr/sbin/syslog-ng",
+    "/usr/sbin/auditd",
 ];
+
+/// Explicit alias for `FORBIDDEN_SHELL_PATHS`: audits remote-login and
+/// privilege-escalation binaries (system `/bin/sh` and `/bin/bash` are
+/// required by Debian minbase/systemd and are not part of this list).
+pub const FORBIDDEN_REMOTE_LOGIN_OR_PRIV_ESC_PATHS: &[&str] = FORBIDDEN_SHELL_PATHS;
 
 // Synthetic `/proc/net` row pointing at syslog port 514 (0x0202) in ESTABLISHED
 // state, used to fail closed when `/proc/net/*` tables cannot be read while
@@ -38,7 +58,36 @@ const UNREADABLE_PROC_NET_SENTINEL: &str =
     "   0: 00000000:0000 00000000:0202 01 0:0 0:0 0 0 0 0 1\n";
 
 pub const FORBIDDEN_TELEMETRY_PORTS: &[u16] = &[
-    514, 2003, 2004, 4317, 4318, 5044, 6514, 8125, 9090, 9200, 9300, 24224,
+    22,    // SSH remote access / exfiltration
+    23,    // Telnet
+    161,   // SNMP
+    162,   // SNMP trap
+    514,   // syslog (UDP/TCP)
+    1514,  // rsyslog alt
+    2003,  // Graphite plaintext
+    2004,  // Graphite pickle
+    2020,  // Fluent Bit
+    3100,  // Grafana Loki
+    4317,  // OpenTelemetry OTLP gRPC
+    4318,  // OpenTelemetry OTLP HTTP
+    5044,  // Logstash Beats
+    6514,  // syslog over TLS
+    8125,  // StatsD
+    8126,  // Datadog APM
+    9090,  // Prometheus
+    9091,  // Prometheus Pushgateway
+    9093,  // Alertmanager
+    9200,  // Elasticsearch HTTP
+    9300,  // Elasticsearch transport
+    9411,  // Zipkin
+    9997,  // Splunk forwarder
+    12201, // Graylog GELF
+    14250, // Jaeger gRPC
+    14268, // Jaeger HTTP
+    24220, // Fluentd monitor
+    24224, // Fluentd
+    55680, // OpenTelemetry legacy gRPC
+    55681, // OpenTelemetry legacy HTTP
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,9 +97,21 @@ pub struct RuntimeInvariants {
     pub writable_non_tmpfs_mounts: Vec<String>,
     pub swap_total_kb: u64,
     pub zero_swap: bool,
+    /// Wire-format compatibility field for `zero-log-invariants-v1`.
+    /// Audits absence of remote-login and privilege-escalation binaries
+    /// (`FORBIDDEN_REMOTE_LOGIN_OR_PRIV_ESC_PATHS`), not `/bin/sh`.
     pub zero_shell_or_ssh_binaries: bool,
+    /// Accurate schema field mirroring `zero_shell_or_ssh_binaries`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_remote_login_or_priv_esc_binaries: Option<bool>,
     pub found_shell_paths: Vec<String>,
+    /// Wire-format compatibility field for `zero-log-invariants-v1`.
+    /// Audits absence of outbound sockets targeting known telemetry/logging
+    /// ports (`FORBIDDEN_TELEMETRY_PORTS`), not all outbound sockets.
     pub zero_unauthorized_outbound_sockets: bool,
+    /// Accurate schema field mirroring `zero_unauthorized_outbound_sockets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_known_telemetry_port_sockets: Option<bool>,
     pub unauthorized_outbound_ports: Vec<u16>,
     pub all_passed: bool,
     pub invariants_digest_hex: String,
@@ -83,8 +144,10 @@ impl RuntimeInvariants {
             swap_total_kb,
             zero_swap,
             zero_shell_or_ssh_binaries,
+            zero_remote_login_or_priv_esc_binaries: Some(zero_shell_or_ssh_binaries),
             found_shell_paths,
             zero_unauthorized_outbound_sockets,
+            zero_known_telemetry_port_sockets: Some(zero_unauthorized_outbound_sockets),
             unauthorized_outbound_ports,
             all_passed,
             invariants_digest_hex: String::new(),
@@ -157,7 +220,17 @@ impl RuntimeInvariants {
         if self.zero_shell_or_ssh_binaries != self.found_shell_paths.is_empty() {
             return false;
         }
+        if let Some(v) = self.zero_remote_login_or_priv_esc_binaries
+            && v != self.zero_shell_or_ssh_binaries
+        {
+            return false;
+        }
         if self.zero_unauthorized_outbound_sockets != self.unauthorized_outbound_ports.is_empty() {
+            return false;
+        }
+        if let Some(v) = self.zero_known_telemetry_port_sockets
+            && v != self.zero_unauthorized_outbound_sockets
+        {
             return false;
         }
         let expected = self.compute_digest_hex();
@@ -240,9 +313,15 @@ fn is_persistent_block_device(device: &str) -> bool {
         || device.starts_with("/dev/mapper/")
         || device.starts_with("/dev/dm-")
         || device.starts_with("/dev/md")
+        || device.starts_with("/dev/nbd")
+        || device.starts_with("/dev/rbd")
+        || device.starts_with("/dev/drbd")
+        || device.starts_with("/dev/zvol/")
 }
 
 fn is_allowed_volatile_or_pseudo_fs(fstype: &str) -> bool {
+    // Exclude `efivarfs`: writable UEFI NVRAM persists across reboots.
+    // Read-only `efivarfs` mounts still pass because `audit_proc_mounts` skips `ro`.
     fstype.starts_with("cgroup")
         || matches!(
             fstype,
@@ -254,13 +333,9 @@ fn is_allowed_volatile_or_pseudo_fs(fstype: &str) -> bool {
                 | "devtmpfs"
                 | "devpts"
                 | "securityfs"
-                | "efivarfs"
                 | "squashfs"
                 | "erofs"
-                | "pstore"
                 | "bpf"
-                | "tracefs"
-                | "debugfs"
                 | "configfs"
                 | "fusectl"
                 | "mqueue"
@@ -1023,20 +1098,23 @@ pub const fn build_sev_snp_derived_key_seccomp_filter(
     ]
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn is_single_threaded_linux() -> bool {
-    fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|line| line.strip_prefix("Threads:"))
-                .and_then(|v| v.trim().parse::<u32>().ok())
-        })
-        == Some(1)
+    fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+        s.lines()
+            .find_map(|line| line.strip_prefix("Threads:"))
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    }) == Some(1)
 }
 
 /// Irreversibly blocks `/dev/sev-guest` `SNP_GET_DERIVED_KEY` across all threads.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     #[repr(C)]
     struct SockFprog {
@@ -1297,7 +1375,8 @@ overlay / overlay rw,lowerdir=/ro,upperdir=/run/upper 0 0
         // Missing required /proc/net table fails closed with sentinel port 514.
         let unreadable_net = read_proc_net_tables(&[("/nonexistent/proc/net/tcp", true)]);
         let net_refs: Vec<&str> = unreadable_net.iter().map(String::as_str).collect();
-        let failed_net = RuntimeInvariants::from_inputs(clean_mounts, "SwapTotal: 0 kB\n", &[], &net_refs);
+        let failed_net =
+            RuntimeInvariants::from_inputs(clean_mounts, "SwapTotal: 0 kB\n", &[], &net_refs);
         assert!(!failed_net.zero_unauthorized_outbound_sockets);
         assert!(!failed_net.all_passed);
         assert_eq!(failed_net.unauthorized_outbound_ports, vec![514]);
@@ -1311,6 +1390,54 @@ overlay / overlay rw,lowerdir=/ro,upperdir=/run/upper 0 0
         let live = collect_live_runtime_invariants();
         assert_eq!(live.version, RUNTIME_INVARIANTS_VERSION);
         assert!(live.verify_digest());
+
+        // Writable pstore, debugfs, tracefs, and efivarfs must be rejected;
+        // read-only efivarfs is allowed.
+        let debug_mounts = "\
+pstore /sys/fs/pstore pstore rw,nosuid,nodev,noexec 0 0
+debugfs /sys/kernel/debug debugfs rw,nosuid,nodev,noexec 0 0
+tracefs /sys/kernel/tracing tracefs rw,nosuid,nodev,noexec 0 0
+efivarfs /sys/firmware/efi/efivars efivarfs rw,nosuid,nodev,noexec 0 0
+";
+        let (dbg_ok, dbg_bad) = audit_proc_mounts(debug_mounts);
+        assert!(!dbg_ok);
+        assert_eq!(
+            dbg_bad,
+            vec![
+                "/sys/firmware/efi/efivars",
+                "/sys/fs/pstore",
+                "/sys/kernel/debug",
+                "/sys/kernel/tracing",
+            ]
+        );
+        let ro_efivar = "efivarfs /sys/firmware/efi/efivars efivarfs ro,nosuid,nodev,noexec 0 0\n";
+        assert_eq!(audit_proc_mounts(ro_efivar), (true, Vec::<String>::new()));
+
+        // Expanded binary and outbound telemetry/SSH port denylists.
+        let (bins_ok, found_bins) = audit_shell_paths(&[
+            "/usr/bin/doas",
+            "/usr/bin/tcpdump",
+            "/usr/sbin/rsyslogd",
+            "/usr/bin/socat",
+            "/bin/sh",
+        ]);
+        assert!(!bins_ok);
+        assert_eq!(
+            found_bins,
+            vec![
+                "/usr/bin/doas",
+                "/usr/bin/socat",
+                "/usr/bin/tcpdump",
+                "/usr/sbin/rsyslogd",
+            ]
+        );
+        // Outbound TCP to port 22 (0x0016) and port 3100 (0x0C1C).
+        let (net_ok, bad_ports) = audit_proc_net_outbound_sockets(&[
+            "   0: 0A000002:9000 C0A8010A:0016 01 0:0 0:0 0 0 0 0 1\n\
+                1: 0A000002:9001 C0A8010A:0C1C 01 0:0 0:0 0 0 0 0 1\n",
+        ]);
+        assert!(!net_ok);
+        assert_eq!(bad_ports, vec![22, 3100]);
     }
 
     #[test]

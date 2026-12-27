@@ -15,12 +15,12 @@ const MIN_DNS_LEN: usize = 12;
 const MAX_RATE_PEERS: usize = 4096;
 const MAX_QUERIES_PER_SEC: u32 = 30;
 const UDP_WORKERS: usize = 64;
-const TCP_WORKERS: usize = 32;
+const TCP_WORKERS: usize = 128;
 const TCP_MAX_CONNS_PER_PEER: usize = 4;
 const TCP_MAX_QUERIES_PER_CONN: usize = 64;
 const TCP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_CONN_LIFETIME: Duration = Duration::from_secs(30);
+const TCP_CONN_LIFETIME: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct RelayPolicy {
@@ -173,11 +173,62 @@ pub fn truncate_udp_response(response: &[u8]) -> Vec<u8> {
     out
 }
 
+fn questions_match_ignore_ascii_case(q1: &[u8], q2: &[u8]) -> bool {
+    if q1.len() != q2.len() || q1.len() < 5 {
+        return false;
+    }
+    let name_len = q1.len() - 4;
+    // QTYPE and QCLASS (final 4 bytes) must match exactly.
+    if q1[name_len..] != q2[name_len..] {
+        return false;
+    }
+    let mut i = 0;
+    while i < name_len {
+        let label_len = q1[i] as usize;
+        if q2[i] as usize != label_len || label_len > 63 {
+            return false;
+        }
+        i += 1;
+        if label_len == 0 {
+            return i == name_len;
+        }
+        if i + label_len > name_len {
+            return false;
+        }
+        if !q1[i..i + label_len].eq_ignore_ascii_case(&q2[i..i + label_len]) {
+            return false;
+        }
+        i += label_len;
+    }
+    false
+}
+
 pub fn valid_dns_response(query: &[u8], answer: &[u8]) -> bool {
-    query.len() >= MIN_DNS_LEN
-        && answer.len() >= MIN_DNS_LEN
-        && answer.len() <= u16::MAX as usize
-        && answer[..2] == query[..2]
+    if query.len() < MIN_DNS_LEN
+        || answer.len() < MIN_DNS_LEN
+        || answer.len() > u16::MAX as usize
+        || answer[..2] != query[..2]
+    {
+        return false;
+    }
+    // QR bit (MSB of flags byte 2) must be 1 (actual response, not reflected query).
+    if (answer[2] & 0x80) == 0 {
+        return false;
+    }
+    let ans_qdcount = u16::from_be_bytes([answer[4], answer[5]]);
+    let q_question = extract_question(query);
+    match ans_qdcount {
+        1 => {
+            let a_question = extract_question(answer);
+            if a_question.is_empty() {
+                return false;
+            }
+            q_question.is_empty() || questions_match_ignore_ascii_case(q_question, a_question)
+        }
+        // Allow QDCOUNT == 0 only for error responses (e.g. FORMERR/SERVFAIL/REFUSED).
+        0 => (answer[3] & 0x0F) != 0,
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -771,5 +822,36 @@ mod tests {
         assert_eq!(got, expected_tcp);
         udp_task.await.unwrap();
         tcp_task.await.unwrap();
+    }
+
+    #[test]
+    fn valid_dns_response_enforces_qr_and_matching_question() {
+        let q_lower = b"\x07example\x03com\x00\x00\x01\x00\x01";
+        let q_upper = b"\x07EXAMPLE\x03COM\x00\x00\x01\x00\x01";
+        let q_other = b"\x05other\x03com\x00\x00\x01\x00\x01";
+
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(q_lower);
+
+        // Valid response with QR=1 and case-insensitive matching question passes.
+        let mut ok_resp = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        ok_resp.extend_from_slice(q_upper);
+        assert!(valid_dns_response(&query, &ok_resp));
+
+        // QR=0 (reflected query) must be rejected.
+        let mut reflected = ok_resp.clone();
+        reflected[2] &= !0x80;
+        assert!(!valid_dns_response(&query, &reflected));
+
+        // Mismatched question section must be rejected.
+        let mut wrong_q = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        wrong_q.extend_from_slice(q_other);
+        assert!(!valid_dns_response(&query, &wrong_q));
+
+        // QDCOUNT=0 with NOERROR must be rejected, but FORMERR (rcode 1) is allowed.
+        let qd0_noerror = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0, 0, 0, 0, 0, 0];
+        assert!(!valid_dns_response(&query, &qd0_noerror));
+        let qd0_formerr = vec![0x12, 0x34, 0x81, 0x81, 0x00, 0x00, 0, 0, 0, 0, 0, 0];
+        assert!(valid_dns_response(&query, &qd0_formerr));
     }
 }

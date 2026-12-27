@@ -15,7 +15,8 @@ use maid_node::hardening::{
 use maid_node::keys::NodeKeys;
 use maid_node::wireguard::{
     apply_peers, count_active_and_load, detect_public_ip_from_route, ensure_interface,
-    interface_up, range_to_ipv6_node_and_net, read_wg_dump, remove_peers, sync_entry_trunks,
+    interface_up, range_to_ipv6_node_and_net, read_wg_dump, remove_peers,
+    scrub_idle_peer_endpoints, sync_entry_trunks,
 };
 
 struct SyncState {
@@ -63,7 +64,8 @@ fn main() {
 
 async fn run(hardening: maid_node::hardening::RamHardeningReport) -> Result<(), String> {
     let mut cfg = Config::from_env()?;
-    let client = ControlPlaneClient::new(&cfg.control_plane_url)?;
+    let client = ControlPlaneClient::new(&cfg.control_plane_url)?
+        .with_send_peer_dns_header(cfg.send_peer_dns_header);
 
     let public_ip = match cfg.public_ip.clone() {
         Some(ip) => ip,
@@ -286,11 +288,24 @@ async fn reconcile_full(
         }
     }
 
-    let peers = read_wg_dump(&cfg.wg_interface).await;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+
+    if interface_up(&cfg.wg_interface).await {
+        let scrubbed =
+            scrub_idle_peer_endpoints(&cfg.wg_interface, now_unix, cfg.idle_scrub_threshold_secs)
+                .await;
+        if scrubbed > 0 {
+            eprintln!(
+                "INFO: scrubbed {scrubbed} idle peer endpoint(s) from {}",
+                cfg.wg_interface
+            );
+        }
+    }
+
+    let peers = read_wg_dump(&cfg.wg_interface).await;
     let (active_users, load_score) =
         count_active_and_load(&peers, now_unix, cfg.active_window_secs, cfg.max_users);
 
@@ -299,9 +314,13 @@ async fn reconcile_full(
             .last_attest_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.attest_interval_secs));
     let attestation = need_attest.then(|| identity.build_signed_payload(keys, &cfg.state_dir));
+    let features = serde_json::json!({
+        "dns_filtering_relay": cfg.advertises_dns_filtering_relay(),
+        "peer_dns_header": cfg.send_peer_dns_header,
+    });
 
     match client
-        .post_heartbeat(creds, active_users, load_score, attestation)
+        .post_heartbeat_with_features(creds, active_users, load_score, attestation, Some(features))
         .await
     {
         Ok(()) => {
