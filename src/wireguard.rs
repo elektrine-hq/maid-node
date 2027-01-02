@@ -36,11 +36,16 @@ const BLOCKED_IPV6_CIDRS: &[&str] = &[
     "::/128",
     "::1/128",
     "::ffff:0:0/96",
+    "::ffff:0:0:0/96",
     "64:ff9b::/96",
+    "64:ff9b:1::/48",
     "100::/64",
+    "2001::/32",
+    "2001:db8::/32",
     "2002::/16",
     "fc00::/7",
     "fe80::/10",
+    "fec0::/10",
     "ff00::/8",
     "fd00:ec2::254/128",
 ];
@@ -2141,9 +2146,22 @@ fn is_forbidden_trunk_ip(ip: std::net::IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_forbidden_trunk_ip(std::net::IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
+            let [a, b, c, d, e, f, _g, _h] = v6.segments();
+            // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated)
+            if a == 0 && b == 0 && c == 0 && d == 0 && e == 0xffff && f == 0 {
+                return true;
+            }
             // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10
-            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xffc0) == 0xfec0
+            if (a & 0xfe00) == 0xfc00 || (a & 0xffc0) == 0xfe80 || (a & 0xffc0) == 0xfec0 {
+                return true;
+            }
+            // 6to4 2002::/16, Teredo 2001::/32, documentation 2001:db8::/32
+            if a == 0x2002 || (a == 0x2001 && (b == 0x0000 || b == 0x0db8)) {
+                return true;
+            }
+            // Discard-only 100::/64 and NAT64 64:ff9b::/96, 64:ff9b:1::/48
+            (a == 0x0100 && b == 0 && c == 0 && d == 0)
+                || (a == 0x0064 && b == 0xff9b && (c == 0 || c == 1))
         }
     }
 }
@@ -3159,5 +3177,47 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t(none)\t(none)\t10.8.0.3/32\t0\t0\
         assert!(should_open_pq_psk_firewall_port(&cfg));
         cfg.pq_psk_port = 0;
         assert!(!should_open_pq_psk_firewall_port(&cfg));
+    }
+
+    #[test]
+    fn l03_blocked_cidrs_and_trunk_ip_guard_cover_ipv6_transition_and_special_use_ranges() {
+        for expected in [
+            "192.0.0.0/24",
+            "198.18.0.0/15",
+            "240.0.0.0/4",
+        ] {
+            assert!(
+                BLOCKED_IPV4_CIDRS.contains(&expected),
+                "missing IPv4 CIDR {expected}"
+            );
+        }
+        for expected in [
+            "2002::/16",
+            "2001::/32",
+            "64:ff9b:1::/48",
+            "::ffff:0:0:0/96",
+            "fec0::/10",
+        ] {
+            assert!(
+                BLOCKED_IPV6_CIDRS.contains(&expected),
+                "missing IPv6 CIDR {expected}"
+            );
+        }
+        for forbidden in [
+            "[2002::1]:51820",
+            "[2001::1]:51820",
+            "[64:ff9b:1::1]:51820",
+            "[::ffff:0:127.0.0.1]:51820",
+            "[fec0::1]:51820",
+            "192.0.0.1:51820",
+            "198.18.0.1:51820",
+            "240.0.0.1:51820",
+        ] {
+            assert!(
+                !valid_trunk_endpoint(forbidden),
+                "expected forbidden trunk endpoint: {forbidden}"
+            );
+        }
+        assert!(valid_trunk_endpoint("[2606:4700:4700::1111]:51820"));
     }
 }
